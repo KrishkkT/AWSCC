@@ -112,9 +112,18 @@ CREATE TABLE IF NOT EXISTS onepass_attendees (
     UNIQUE(event_id, email)
 );
 
--- Ensure attribution columns exist if table was previously created
+-- Ensure attribution and counter desk columns exist if table was previously created
 DO $$ 
 BEGIN
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'onepass_attendees' AND column_name = 'counter') THEN
+        ALTER TABLE onepass_attendees ADD COLUMN counter VARCHAR(128);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'onepass_attendees' AND column_name = 'counter_number') THEN
+        ALTER TABLE onepass_attendees ADD COLUMN counter_number INTEGER;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'onepass_attendees' AND column_name = 'counter_category') THEN
+        ALTER TABLE onepass_attendees ADD COLUMN counter_category VARCHAR(128);
+    END IF;
     IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'onepass_attendees' AND column_name = 'checked_in_by_id') THEN
         ALTER TABLE onepass_attendees ADD COLUMN checked_in_by_id VARCHAR(64);
     END IF;

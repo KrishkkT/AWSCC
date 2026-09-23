@@ -277,7 +277,26 @@ export async function syncOnePassFullDatabaseToSupabase() {
         }
 
         // 6. Sync attendees (with full attribution data)
-        const attendees = snapshot.attendees || [];
+        // 6. Sync attendees (with full attribution data, excluding tombstones)
+        const rawAttendees = snapshot.attendees || [];
+        const tombstoneSet = new Set([
+            ...(globalThis.__onepass_deleted_ids__ || []),
+            ...(Array.isArray(snapshot.deleted_attendee_ids) ? snapshot.deleted_attendee_ids : [])
+        ]);
+
+        const attendees = rawAttendees.filter(a => {
+            if (!a || !a.id) return false;
+            const idStr = String(a.id).trim();
+            const bIdStr = String(a.booking_id || '').trim();
+            const qrStr = String(a.qr_identifier || '').trim();
+            if (tombstoneSet.has(idStr) || tombstoneSet.has(idStr.toLowerCase()) ||
+                (bIdStr && (tombstoneSet.has(bIdStr) || tombstoneSet.has(bIdStr.toLowerCase()))) ||
+                (qrStr && (tombstoneSet.has(qrStr) || tombstoneSet.has(qrStr.toLowerCase())))) {
+                return false;
+            }
+            return true;
+        });
+
         if (attendees.length > 0) {
             const attRows = attendees.map(a => ({
                 id: a.id,
@@ -295,7 +314,12 @@ export async function syncOnePassFullDatabaseToSupabase() {
                 assigned_workshop_id: a.assigned_workshop_id || null,
                 checked_in_by_id: a.checked_in_by_id || null,
                 checked_in_by_name: a.checked_in_by_name || null,
-                checked_in_by_role: a.checked_in_by_role || null
+                checked_in_by_role: a.checked_in_by_role || null,
+                counter: a.counter || null,
+                counter_number: a.counter_number ? Number(a.counter_number) : null,
+                counter_category: a.counter_category || null,
+                created_at: a.created_at || new Date().toISOString(),
+                updated_at: a.updated_at || new Date().toISOString()
             }));
 
             for (let i = 0; i < attRows.length; i += 50) {
@@ -305,23 +329,9 @@ export async function syncOnePassFullDatabaseToSupabase() {
             }
         }
 
-        // Reconcile deleted attendees from Supabase:
-        // Delete any attendee rows in Supabase that are not present in snapshot.attendees for existing events
-        if (events.length > 0) {
-            for (const evt of events) {
-                const localEventAttIds = new Set(attendees.filter(a => a.event_id === evt.id).map(a => a.id));
-                const { data: cloudAtts } = await supabase.from('onepass_attendees').select('id').eq('event_id', evt.id);
-                if (cloudAtts && cloudAtts.length > 0) {
-                    const deletedIds = cloudAtts.filter(ca => !localEventAttIds.has(ca.id)).map(ca => ca.id);
-                    if (deletedIds.length > 0) {
-                        for (let i = 0; i < deletedIds.length; i += 50) {
-                            const chunk = deletedIds.slice(i, i + 50);
-                            await supabase.from('onepass_attendees').delete().in('id', chunk);
-                        }
-                    }
-                }
-            }
-        }
+        // Note: Automatic bulk reconciliation deletion of attendees is omitted to prevent 
+        // accidental data loss when local cache is incomplete or during server restart.
+        // Attendee deletions are handled explicitly via deleteAttendee / deleteEvent calls.
 
         // 7. Sync resource claims
         const resourceClaims = snapshot.resource_claims || [];

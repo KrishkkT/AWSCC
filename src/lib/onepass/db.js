@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import os from 'os';
+import { supabase } from '../supabase.js';
 
 // Paths for OnePass JSON database storage (local backup only)
 const LOCAL_DATA_DIR = path.join(process.cwd(), 'data');
@@ -90,53 +91,191 @@ function getActiveDbFilePath() {
 // ═══════════════════════════════════════════════════════════════════
 // SUPABASE DIRECT HELPERS: Non-blocking, instant writes & deletes
 // ═══════════════════════════════════════════════════════════════════
-export async function deleteFromSupabaseDirect(tableName, filter) {
+
+if (!globalThis.__onepass_deleted_ids__) {
+    globalThis.__onepass_deleted_ids__ = new Set();
+}
+if (!globalThis.__onepass_locally_updated_attendees__) {
+    globalThis.__onepass_locally_updated_attendees__ = new Map();
+}
+
+export function registerDeletedAttendeeIds(ids) {
+    if (!ids) return;
+    const arr = Array.isArray(ids) ? ids : [ids];
+    for (const id of arr) {
+        if (!id) continue;
+        const str = id.toString().trim();
+        globalThis.__onepass_deleted_ids__.add(str);
+        globalThis.__onepass_deleted_ids__.add(str.toLowerCase());
+        globalThis.__onepass_locally_updated_attendees__.delete(str);
+        globalThis.__onepass_locally_updated_attendees__.delete(str.toLowerCase());
+    }
+}
+
+export function registerUpdatedAttendee(attendee) {
+    if (!attendee || !attendee.id) return;
+    const id = attendee.id.toString().trim();
+    // Clear from active tombstones if this attendee was imported/created/updated
+    globalThis.__onepass_deleted_ids__.delete(id);
+    globalThis.__onepass_deleted_ids__.delete(id.toLowerCase());
+    if (attendee.booking_id) {
+        globalThis.__onepass_deleted_ids__.delete(attendee.booking_id.toString().trim());
+        globalThis.__onepass_deleted_ids__.delete(attendee.booking_id.toString().trim().toLowerCase());
+    }
+    if (attendee.qr_identifier) {
+        globalThis.__onepass_deleted_ids__.delete(attendee.qr_identifier.toString().trim());
+        globalThis.__onepass_deleted_ids__.delete(attendee.qr_identifier.toString().trim().toLowerCase());
+    }
+    globalThis.__onepass_locally_updated_attendees__.set(attendee.id, attendee);
+    if (attendee.booking_id) globalThis.__onepass_locally_updated_attendees__.set(attendee.booking_id, attendee);
+    if (attendee.qr_identifier) globalThis.__onepass_locally_updated_attendees__.set(attendee.qr_identifier, attendee);
+}
+
+function sanitizeRecordForSupabase(tableName, record) {
+    if (!record || typeof record !== 'object') return record;
+    if (tableName === 'onepass_attendees') {
+        return {
+            id: record.id,
+            event_id: record.event_id,
+            name: record.name || '',
+            email: record.email || '',
+            phone: record.phone || '',
+            ticket_type: record.ticket_type || 'Attendee',
+            booking_id: record.booking_id || record.id,
+            qr_identifier: record.qr_identifier || record.id,
+            qr_token: record.qr_token || record.id,
+            check_in_status: record.check_in_status || 'NOT_CHECKED_IN',
+            check_in_time: record.check_in_time || null,
+            assigned_track_id: record.assigned_track_id || null,
+            assigned_workshop_id: record.assigned_workshop_id || null,
+            checked_in_by_id: record.checked_in_by_id || null,
+            checked_in_by_name: record.checked_in_by_name || null,
+            checked_in_by_role: record.checked_in_by_role || null,
+            counter: record.counter || null,
+            counter_number: record.counter_number ? Number(record.counter_number) : null,
+            counter_category: record.counter_category || null,
+            created_at: record.created_at || new Date().toISOString(),
+            updated_at: record.updated_at || new Date().toISOString()
+        };
+    }
+    return record;
+}
+
+export async function deleteFromSupabaseDirect(tableName, filter, colName = 'id') {
     try {
-        const { supabase } = await import('@/lib/supabase');
-        if (!supabase) return;
+        if (!supabase) return { success: false, error: 'No Supabase client' };
         if (typeof filter === 'string') {
-            const { error } = await supabase.from(tableName).delete().eq('id', filter);
-            if (error) console.warn(`[Supabase Delete] Error on ${tableName}:`, error.message);
+            if (tableName === 'onepass_attendees') {
+                registerDeletedAttendeeIds(filter);
+            }
+            const { error: err1 } = await supabase.from(tableName).delete().eq(colName, filter);
+            if (tableName === 'onepass_attendees') {
+                await supabase.from(tableName).delete().eq('booking_id', filter);
+                await supabase.from(tableName).delete().eq('qr_identifier', filter);
+            }
+            if (err1) console.warn(`[Supabase Delete] Error on ${tableName}:`, err1.message);
         } else if (Array.isArray(filter)) {
+            if (tableName === 'onepass_attendees') {
+                registerDeletedAttendeeIds(filter);
+            }
             for (let i = 0; i < filter.length; i += 50) {
                 const chunk = filter.slice(i, i + 50);
-                const { error } = await supabase.from(tableName).delete().in('id', chunk);
-                if (error) console.warn(`[Supabase Delete Batch] Error on ${tableName}:`, error.message);
+                const { error: err1 } = await supabase.from(tableName).delete().in(colName, chunk);
+                if (tableName === 'onepass_attendees') {
+                    await supabase.from(tableName).delete().in('booking_id', chunk);
+                    await supabase.from(tableName).delete().in('qr_identifier', chunk);
+                }
+                if (err1) console.warn(`[Supabase Delete Batch] Error on ${tableName}:`, err1.message);
             }
         } else if (typeof filter === 'object' && filter !== null) {
             const { error } = await supabase.from(tableName).delete().match(filter);
             if (error) console.warn(`[Supabase Delete Match] Error on ${tableName}:`, error.message);
         }
+        return { success: true };
     } catch (e) {
-        console.warn(`[Supabase Delete] Notice for ${tableName}:`, e.message);
+        console.warn(`[Supabase Delete] Exception for ${tableName}:`, e.message);
+        return { success: false, error: e.message };
     }
 }
 
 export async function upsertToSupabaseDirect(tableName, recordOrRecords) {
     try {
-        const { supabase } = await import('@/lib/supabase');
-        if (!supabase) return;
+        if (!supabase) return { success: false, error: 'No Supabase client' };
         const rows = Array.isArray(recordOrRecords) ? recordOrRecords : [recordOrRecords];
-        if (rows.length === 0) return;
-        for (let i = 0; i < rows.length; i += 50) {
-            const chunk = rows.slice(i, i + 50);
-            await supabase.from(tableName).upsert(chunk, { onConflict: 'id' });
+        if (rows.length === 0) return { success: true };
+        const sanitizedRows = rows.map(r => sanitizeRecordForSupabase(tableName, r));
+        for (let i = 0; i < sanitizedRows.length; i += 50) {
+            const chunk = sanitizedRows.slice(i, i + 50);
+            const { error } = await supabase.from(tableName).upsert(chunk, { onConflict: 'id' });
+            if (error) {
+                console.warn(`[Supabase Upsert Error] ${tableName}:`, error.message);
+                // Fallback: If error is due to missing counter columns in user's Supabase schema, retry with core schema
+                if (tableName === 'onepass_attendees' && error.message.toLowerCase().includes('column')) {
+                    const fallbackChunk = chunk.map(({ counter, counter_number, counter_category, ...core }) => core);
+                    const { error: fallbackErr } = await supabase.from(tableName).upsert(fallbackChunk, { onConflict: 'id' });
+                    if (fallbackErr) {
+                        console.warn(`[Supabase Fallback Upsert Error] ${tableName}:`, fallbackErr.message);
+                    }
+                }
+            }
         }
+        return { success: true };
     } catch (e) {
-        console.warn(`[Supabase Upsert] Notice for ${tableName}:`, e.message);
+        console.warn(`[Supabase Upsert Exception] ${tableName}:`, e.message);
+        return { success: false, error: e.message };
     }
+}
+
+/**
+ * Helper to fetch ALL records from a Supabase table using range pagination loop.
+ * Prevents PostgREST 1000-row truncation limit.
+ */
+async function fetchAllFromSupabase(supabaseClient, tableName, selectStr = '*', orderCol = null, limit = null) {
+    const PAGE_SIZE = 1000;
+    let allRecords = [];
+    let from = 0;
+    let hasMore = true;
+
+    while (hasMore) {
+        let to = from + PAGE_SIZE - 1;
+        if (limit && to >= limit) {
+            to = limit - 1;
+        }
+
+        let query = supabaseClient.from(tableName).select(selectStr);
+        if (orderCol) {
+            query = query.order(orderCol, { ascending: false });
+        }
+        query = query.range(from, to);
+
+        const { data, error } = await query;
+        if (error || !Array.isArray(data)) {
+            console.warn(`[OnePass DB] Warning fetching ${tableName} at range [${from}-${to}]:`, error?.message);
+            break;
+        }
+
+        allRecords = allRecords.concat(data);
+
+        if (data.length < PAGE_SIZE || (limit && allRecords.length >= limit)) {
+            hasMore = false;
+        } else {
+            from += PAGE_SIZE;
+        }
+    }
+
+    return allRecords;
 }
 
 // ═══════════════════════════════════════════════════════════════════
 // SUPABASE HYDRATION: On cold start, pull ALL data from Supabase
-// so the local cache reflects the latest cloud state, not a stale
+// so the local cache reflects the latest cloud state.
 // ═══════════════════════════════════════════════════════════════════
-// SUPABASE HYDRATION: On cold start, pull ALL data from Supabase
-// as the sole source of truth. If cloud is empty, state is empty.
-// ═══════════════════════════════════════════════════════════════════
-async function hydrateFromSupabase() {
-    // Only hydrate once per container lifecycle
-    if (globalThis.__onepass_supabase_hydrated__) return;
+async function hydrateFromSupabase(force = false) {
+    // Only hydrate once per container lifecycle, unless force is explicitly true
+    if (globalThis.__onepass_supabase_hydrated__ && !force) return;
+    if (force) {
+        globalThis.__onepass_supabase_hydrated__ = false;
+    }
 
     // If another request is already hydrating, wait for it
     if (globalThis.__onepass_hydration_promise__) {
@@ -146,15 +285,23 @@ async function hydrateFromSupabase() {
 
     globalThis.__onepass_hydration_promise__ = (async () => {
         try {
-            const { supabase } = await import('@/lib/supabase');
+            // ─── STEP 0: Seed cache from local file IMMEDIATELY (prevents count → 0 during cloud load) ───
+            if (!globalThis.__onepass_db_cache__) {
+                const localSeed = loadDbFromFile();
+                if (localSeed && Array.isArray(localSeed.attendees) && localSeed.attendees.length > 0) {
+                    globalThis.__onepass_db_cache__ = localSeed;
+                    console.log(`[OnePass DB] ⚡ Seeded in-memory cache from local disk (${localSeed.attendees.length} attendees) while connecting to Supabase...`);
+                }
+            }
+
             if (!supabase) {
                 console.warn('[OnePass DB] Supabase client unavailable');
                 return;
             }
 
-            console.log('[OnePass DB] ☁️ Connecting directly to Supabase...');
+            console.log('[OnePass DB] ☁️ Connecting directly to Supabase with paginated fetching...');
 
-            // Pull all tables in parallel for speed
+            // Fetch all tables with full pagination to bypass 1000 row limits
             const [
                 usersRes,
                 eventsRes,
@@ -168,22 +315,22 @@ async function hydrateFromSupabase() {
                 workshopAccessRes,
                 auditRes
             ] = await Promise.allSettled([
-                supabase.from('onepass_users').select('*'),
-                supabase.from('onepass_events').select('*'),
-                supabase.from('onepass_event_volunteers').select('*'),
-                supabase.from('onepass_attendees').select('*'),
-                supabase.from('onepass_tracks').select('*'),
-                supabase.from('onepass_workshops').select('*'),
-                supabase.from('onepass_resources').select('*'),
-                supabase.from('onepass_resource_claims').select('*'),
-                supabase.from('onepass_track_access_logs').select('*'),
-                supabase.from('onepass_workshop_access_logs').select('*'),
-                supabase.from('onepass_audit_logs').select('*').order('timestamp', { ascending: false }).limit(500)
+                fetchAllFromSupabase(supabase, 'onepass_users'),
+                fetchAllFromSupabase(supabase, 'onepass_events'),
+                fetchAllFromSupabase(supabase, 'onepass_event_volunteers'),
+                fetchAllFromSupabase(supabase, 'onepass_attendees'),
+                fetchAllFromSupabase(supabase, 'onepass_tracks'),
+                fetchAllFromSupabase(supabase, 'onepass_workshops'),
+                fetchAllFromSupabase(supabase, 'onepass_resources'),
+                fetchAllFromSupabase(supabase, 'onepass_resource_claims'),
+                fetchAllFromSupabase(supabase, 'onepass_track_access_logs'),
+                fetchAllFromSupabase(supabase, 'onepass_workshop_access_logs'),
+                fetchAllFromSupabase(supabase, 'onepass_audit_logs', '*', 'timestamp', 500)
             ]);
 
             const extract = (res) => {
-                if (res.status === 'fulfilled' && res.value && !res.value.error && Array.isArray(res.value.data)) {
-                    return res.value.data;
+                if (res.status === 'fulfilled' && Array.isArray(res.value)) {
+                    return res.value;
                 }
                 return null;
             };
@@ -200,19 +347,141 @@ async function hydrateFromSupabase() {
             const cloudWorkshopAccess = extract(workshopAccessRes);
             const cloudAudit = extract(auditRes);
 
-            // Supabase is the sole source of truth. If empty, database is empty.
+            const localBaseline = loadDbFromFile();
+
+            // Safe fallback: if cloud returned empty or null for attendees/events but local file has data,
+            // fallback to local baseline to prevent wiping data on transient cloud errors
+            const finalUsers = cloudUsers !== null && cloudUsers.length > 0 ? cloudUsers : (localBaseline.users || []);
+            const finalEvents = cloudEvents !== null && cloudEvents.length > 0 ? cloudEvents : (localBaseline.events || []);
+            const finalVolunteers = cloudEventVolunteers !== null ? cloudEventVolunteers : (localBaseline.event_volunteers || []);
+            
+            // For attendees: Build local map from active in-memory cache and local baseline
+            const localAttendeeMap = new Map();
+            const activeCache = globalThis.__onepass_db_cache__ || {};
+            const candidates = [
+                ...(Array.isArray(localBaseline.attendees) ? localBaseline.attendees : []),
+                ...(Array.isArray(activeCache.attendees) ? activeCache.attendees : [])
+            ];
+            for (const la of candidates) {
+                if (!la) continue;
+                if (la.id) localAttendeeMap.set(la.id, la);
+                if (la.booking_id) localAttendeeMap.set(la.booking_id, la);
+                if (la.qr_identifier) localAttendeeMap.set(la.qr_identifier, la);
+            }
+
+            const cloudAttendeesList = Array.isArray(cloudAttendees) ? cloudAttendees : [];
+            const cloudIdSet = new Set();
+            for (const ca of cloudAttendeesList) {
+                if (ca.id) {
+                    cloudIdSet.add(ca.id);
+                    cloudIdSet.add(String(ca.id).toLowerCase());
+                }
+                if (ca.booking_id) {
+                    cloudIdSet.add(ca.booking_id);
+                    cloudIdSet.add(String(ca.booking_id).toLowerCase());
+                }
+                if (ca.qr_identifier) {
+                    cloudIdSet.add(ca.qr_identifier);
+                    cloudIdSet.add(String(ca.qr_identifier).toLowerCase());
+                }
+            }
+
+            // Find non-deleted local attendees that are not in cloud yet (e.g. freshly imported or created before cloud sync)
+            const localNewAttendees = [];
+            const seenNewIds = new Set();
+            for (const la of candidates) {
+                if (!la || !la.id) continue;
+                const idStr = (la.id || '').toString().trim();
+                const bIdStr = (la.booking_id || '').toString().trim();
+                const qrStr = (la.qr_identifier || '').toString().trim();
+
+                // Skip if deleted
+                if (globalThis.__onepass_deleted_ids__.has(idStr) ||
+                    globalThis.__onepass_deleted_ids__.has(idStr.toLowerCase()) ||
+                    (bIdStr && (globalThis.__onepass_deleted_ids__.has(bIdStr) || globalThis.__onepass_deleted_ids__.has(bIdStr.toLowerCase()))) ||
+                    (qrStr && (globalThis.__onepass_deleted_ids__.has(qrStr) || globalThis.__onepass_deleted_ids__.has(qrStr.toLowerCase())))) {
+                    continue;
+                }
+
+                // If not in cloud and not seen in this pass
+                if (!cloudIdSet.has(la.id) && !seenNewIds.has(la.id)) {
+                    seenNewIds.add(la.id);
+                    localNewAttendees.push(la);
+                }
+            }
+
+            // Merge cloud list with local attendees that are not yet in cloud
+            let rawAttendees = cloudAttendees !== null
+                ? [...cloudAttendeesList, ...localNewAttendees]
+                : (localBaseline.attendees || []);
+
+            let finalAttendees = rawAttendees.filter(a => {
+                if (!a) return false;
+                const idStr = (a.id || '').toString().trim();
+                const bIdStr = (a.booking_id || '').toString().trim();
+                const qrStr = (a.qr_identifier || '').toString().trim();
+                if (globalThis.__onepass_deleted_ids__.has(idStr) ||
+                    globalThis.__onepass_deleted_ids__.has(idStr.toLowerCase()) ||
+                    globalThis.__onepass_deleted_ids__.has(bIdStr) ||
+                    globalThis.__onepass_deleted_ids__.has(bIdStr.toLowerCase()) ||
+                    globalThis.__onepass_deleted_ids__.has(qrStr) ||
+                    globalThis.__onepass_deleted_ids__.has(qrStr.toLowerCase())) {
+                    return false;
+                }
+                return true;
+            });
+
+            // Asynchronously ensure any unsynced local attendees for valid events are pushed to Supabase immediately
+            const validEventIds = new Set(finalEvents.map(e => e.id));
+            const syncableNewAttendees = localNewAttendees.filter(a => validEventIds.has(a.event_id));
+            if (syncableNewAttendees.length > 0) {
+                upsertToSupabaseDirect('onepass_attendees', syncableNewAttendees).catch(e => {
+                    console.warn('[OnePass DB] Background sync of local attendees to Supabase failed:', e.message);
+                });
+            }
+
+            // Merge local status overrides using Last-Write-Wins timestamp comparison for existing attendees
+            finalAttendees = finalAttendees.map(a => {
+                const localOverride = globalThis.__onepass_locally_updated_attendees__.get(a.id) ||
+                                       globalThis.__onepass_locally_updated_attendees__.get(a.booking_id) ||
+                                       globalThis.__onepass_locally_updated_attendees__.get(a.qr_identifier);
+                const localRecord = localAttendeeMap.get(a.id) || localAttendeeMap.get(a.booking_id) || localAttendeeMap.get(a.qr_identifier);
+
+                let merged = { ...a };
+
+                const cloudTime = a.updated_at ? new Date(a.updated_at).getTime() : 0;
+                const overrideTime = localOverride?.updated_at ? new Date(localOverride.updated_at).getTime() : 0;
+                const baselineTime = localRecord?.updated_at ? new Date(localRecord.updated_at).getTime() : 0;
+
+                if (localOverride && overrideTime >= cloudTime) {
+                    merged = { ...merged, ...localOverride };
+                } else if (localRecord && baselineTime > cloudTime) {
+                    merged = { ...merged, ...localRecord };
+                }
+
+                // Preserve counter fields if missing in cloud payload
+                if (!merged.counter && (localRecord?.counter || localOverride?.counter)) {
+                    merged.counter = localRecord?.counter || localOverride?.counter;
+                    merged.counter_number = localRecord?.counter_number || localOverride?.counter_number;
+                    merged.counter_category = localRecord?.counter_category || localOverride?.counter_category;
+                }
+
+                return merged;
+            });
+
             const hydratedDb = {
-                users: cloudUsers !== null ? cloudUsers : [],
-                events: cloudEvents !== null ? cloudEvents : [],
-                event_volunteers: cloudEventVolunteers !== null ? cloudEventVolunteers : [],
-                attendees: cloudAttendees !== null ? cloudAttendees : [],
-                tracks: cloudTracks !== null ? cloudTracks : [],
-                workshops: cloudWorkshops !== null ? cloudWorkshops : [],
-                resources: cloudResources !== null ? cloudResources : [],
-                resource_claims: cloudResourceClaims !== null ? cloudResourceClaims : [],
-                track_access_logs: cloudTrackAccess !== null ? cloudTrackAccess : [],
-                workshop_access_logs: cloudWorkshopAccess !== null ? cloudWorkshopAccess : [],
-                audit_logs: cloudAudit !== null ? cloudAudit : [],
+                users: finalUsers,
+                events: finalEvents,
+                event_volunteers: finalVolunteers,
+                attendees: finalAttendees,
+                tracks: cloudTracks !== null ? cloudTracks : (localBaseline.tracks || []),
+                workshops: cloudWorkshops !== null ? cloudWorkshops : (localBaseline.workshops || []),
+                resources: cloudResources !== null ? cloudResources : (localBaseline.resources || []),
+                resource_claims: cloudResourceClaims !== null ? cloudResourceClaims : (localBaseline.resource_claims || []),
+                track_access_logs: cloudTrackAccess !== null ? cloudTrackAccess : (localBaseline.track_access_logs || []),
+                workshop_access_logs: cloudWorkshopAccess !== null ? cloudWorkshopAccess : (localBaseline.workshop_access_logs || []),
+                audit_logs: cloudAudit !== null ? cloudAudit : (localBaseline.audit_logs || []),
+                deleted_attendee_ids: Array.from(globalThis.__onepass_deleted_ids__),
                 system_settings: {
                     app_name: 'OnePass',
                     tagline: 'One QR. Every interaction.',
@@ -360,8 +629,8 @@ export const OnePassDB = {
      * It only fetches from Supabase ONCE per container lifecycle (cold start).
      * Subsequent calls are instant no-ops.
      */
-    async ensureHydrated() {
-        await hydrateFromSupabase();
+    async ensureHydrated(force = false) {
+        await hydrateFromSupabase(force);
     },
 
     // Acquire a lock for key
@@ -436,7 +705,7 @@ export const OnePassDB = {
         return users.find(u => u.id === id) || null;
     },
 
-    createUser(userData) {
+    async createUser(userData) {
         const db = loadDb();
         const user = {
             id: userData.id || `usr_${crypto.randomBytes(8).toString('hex')}`,
@@ -450,11 +719,11 @@ export const OnePassDB = {
         };
         db.users.push(user);
         saveDb(db);
-        upsertToSupabaseDirect('onepass_users', user);
+        await upsertToSupabaseDirect('onepass_users', user);
         return user;
     },
 
-    updateUser(id, updates) {
+    async updateUser(id, updates) {
         const db = loadDb();
         const index = db.users.findIndex(u => u.id === id);
         if (index === -1) return null;
@@ -464,7 +733,7 @@ export const OnePassDB = {
             updated_at: new Date().toISOString()
         };
         saveDb(db);
-        upsertToSupabaseDirect('onepass_users', db.users[index]);
+        await upsertToSupabaseDirect('onepass_users', db.users[index]);
         return db.users[index];
     },
 
@@ -533,7 +802,7 @@ export const OnePassDB = {
         return events.find(e => e.id === id) || null;
     },
 
-    createEvent(eventData) {
+    async createEvent(eventData) {
         const db = loadDb();
         const event = {
             id: eventData.id || `evt_${crypto.randomBytes(8).toString('hex')}`,
@@ -558,11 +827,11 @@ export const OnePassDB = {
         };
         db.events.push(event);
         saveDb(db);
-        upsertToSupabaseDirect('onepass_events', event);
+        await upsertToSupabaseDirect('onepass_events', event);
         return event;
     },
 
-    updateEvent(id, updates) {
+    async updateEvent(id, updates) {
         const db = loadDb();
         const index = db.events.findIndex(e => e.id === id);
         if (index === -1) return null;
@@ -572,28 +841,46 @@ export const OnePassDB = {
             updated_at: new Date().toISOString()
         };
         saveDb(db);
-        upsertToSupabaseDirect('onepass_events', db.events[index]);
+        await upsertToSupabaseDirect('onepass_events', db.events[index]);
         return db.events[index];
     },
 
     async deleteEvent(id) {
         const db = loadDb();
-        db.events = db.events.filter(e => e.id !== id);
-        db.tracks = db.tracks.filter(t => t.event_id !== id);
-        db.workshops = db.workshops.filter(w => w.event_id !== id);
-        db.resources = db.resources.filter(r => r.event_id !== id);
-        db.attendees = db.attendees.filter(a => a.event_id !== id);
-        db.resource_claims = db.resource_claims.filter(c => c.event_id !== id);
-        db.track_access_logs = db.track_access_logs.filter(l => l.event_id !== id);
-        db.workshop_access_logs = db.workshop_access_logs.filter(l => l.event_id !== id);
-        db.event_volunteers = db.event_volunteers.filter(ev => ev.event_id !== id);
+        const eventAttendees = (db.attendees || []).filter(a => a.event_id === id);
+        const attendeeIds = eventAttendees.map(a => a.id);
+        registerDeletedAttendeeIds(attendeeIds);
+
+        // 1. Supabase Delete (Child rows first -> Parent event)
+        try {
+            await deleteFromSupabaseDirect('onepass_resource_claims', { event_id: id });
+            await deleteFromSupabaseDirect('onepass_track_access_logs', { event_id: id });
+            await deleteFromSupabaseDirect('onepass_workshop_access_logs', { event_id: id });
+            await deleteFromSupabaseDirect('onepass_tracks', { event_id: id });
+            await deleteFromSupabaseDirect('onepass_workshops', { event_id: id });
+            await deleteFromSupabaseDirect('onepass_resources', { event_id: id });
+            await deleteFromSupabaseDirect('onepass_attendees', { event_id: id });
+            await deleteFromSupabaseDirect('onepass_event_volunteers', { event_id: id });
+            await deleteFromSupabaseDirect('onepass_events', id);
+        } catch (e) {
+            console.warn('[OnePass DB] Supabase deleteEvent warning:', e.message);
+        }
+
+        // 2. In-memory cache delete
+        db.events = (db.events || []).filter(e => e.id !== id);
+        db.tracks = (db.tracks || []).filter(t => t.event_id !== id);
+        db.workshops = (db.workshops || []).filter(w => w.event_id !== id);
+        db.resources = (db.resources || []).filter(r => r.event_id !== id);
+        db.attendees = (db.attendees || []).filter(a => a.event_id !== id);
+        db.resource_claims = (db.resource_claims || []).filter(c => c.event_id !== id);
+        db.track_access_logs = (db.track_access_logs || []).filter(l => l.event_id !== id);
+        db.workshop_access_logs = (db.workshop_access_logs || []).filter(l => l.event_id !== id);
+        db.event_volunteers = (db.event_volunteers || []).filter(ev => ev.event_id !== id);
+        if (!Array.isArray(db.deleted_attendee_ids)) db.deleted_attendee_ids = [];
+        db.deleted_attendee_ids.push(...attendeeIds);
+
+        // 3. Local JSON snapshot write
         saveDb(db);
-        await deleteFromSupabaseDirect('onepass_events', id);
-        await deleteFromSupabaseDirect('onepass_tracks', { event_id: id });
-        await deleteFromSupabaseDirect('onepass_workshops', { event_id: id });
-        await deleteFromSupabaseDirect('onepass_resources', { event_id: id });
-        await deleteFromSupabaseDirect('onepass_attendees', { event_id: id });
-        await deleteFromSupabaseDirect('onepass_event_volunteers', { event_id: id });
         return true;
     },
 
@@ -698,7 +985,7 @@ export const OnePassDB = {
         };
     },
 
-    createTrack(trackData) {
+    async createTrack(trackData) {
         const db = loadDb();
         const track = {
             id: trackData.id || `trk_${crypto.randomBytes(6).toString('hex')}`,
@@ -711,11 +998,11 @@ export const OnePassDB = {
         };
         db.tracks.push(track);
         saveDb(db);
-        upsertToSupabaseDirect('onepass_tracks', track);
+        await upsertToSupabaseDirect('onepass_tracks', track);
         return track;
     },
 
-    updateTrack(id, updates) {
+    async updateTrack(id, updates) {
         const db = loadDb();
         const index = db.tracks.findIndex(t => t.id === id);
         if (index === -1) return null;
@@ -725,7 +1012,7 @@ export const OnePassDB = {
             capacity: updates.capacity !== undefined ? parseInt(updates.capacity, 10) : db.tracks[index].capacity
         };
         saveDb(db);
-        upsertToSupabaseDirect('onepass_tracks', db.tracks[index]);
+        await upsertToSupabaseDirect('onepass_tracks', db.tracks[index]);
         return db.tracks[index];
     },
 
@@ -769,7 +1056,7 @@ export const OnePassDB = {
         };
     },
 
-    createWorkshop(workshopData) {
+    async createWorkshop(workshopData) {
         const db = loadDb();
         const workshop = {
             id: workshopData.id || `wks_${crypto.randomBytes(6).toString('hex')}`,
@@ -786,11 +1073,11 @@ export const OnePassDB = {
         };
         db.workshops.push(workshop);
         saveDb(db);
-        upsertToSupabaseDirect('onepass_workshops', workshop);
+        await upsertToSupabaseDirect('onepass_workshops', workshop);
         return workshop;
     },
 
-    updateWorkshop(id, updates) {
+    async updateWorkshop(id, updates) {
         const db = loadDb();
         const index = db.workshops.findIndex(w => w.id === id);
         if (index === -1) return null;
@@ -800,7 +1087,7 @@ export const OnePassDB = {
             capacity: updates.capacity !== undefined ? parseInt(updates.capacity, 10) : db.workshops[index].capacity
         };
         saveDb(db);
-        upsertToSupabaseDirect('onepass_workshops', db.workshops[index]);
+        await upsertToSupabaseDirect('onepass_workshops', db.workshops[index]);
         return db.workshops[index];
     },
 
@@ -842,7 +1129,7 @@ export const OnePassDB = {
         };
     },
 
-    createResource(resData) {
+    async createResource(resData) {
         const db = loadDb();
         const res = {
             id: resData.id || `res_${crypto.randomBytes(6).toString('hex')}`,
@@ -859,11 +1146,11 @@ export const OnePassDB = {
         };
         db.resources.push(res);
         saveDb(db);
-        upsertToSupabaseDirect('onepass_resources', res);
+        await upsertToSupabaseDirect('onepass_resources', res);
         return res;
     },
 
-    updateResource(id, updates) {
+    async updateResource(id, updates) {
         const db = loadDb();
         const index = db.resources.findIndex(r => r.id === id);
         if (index === -1) return null;
@@ -873,7 +1160,7 @@ export const OnePassDB = {
             capacity: updates.capacity !== undefined ? (updates.capacity ? parseInt(updates.capacity, 10) : null) : db.resources[index].capacity
         };
         saveDb(db);
-        upsertToSupabaseDirect('onepass_resources', db.resources[index]);
+        await upsertToSupabaseDirect('onepass_resources', db.resources[index]);
         return db.resources[index];
     },
 
@@ -954,24 +1241,36 @@ export const OnePassDB = {
         if (!qrIdentifierOrToken) return null;
         const cleanQR = qrIdentifierOrToken.trim().toLowerCase();
 
-        // 1. Direct match on qr_identifier or qr_token (case-insensitive)
+        // 1. Direct exact match on qr_identifier, qr_token, booking_id, registration_id, email, or id
         let attendee = db.attendees.find(a =>
             a.event_id === eventId && (
                 (a.qr_identifier && a.qr_identifier.toLowerCase() === cleanQR) ||
                 (a.qr_token && a.qr_token.toLowerCase() === cleanQR) ||
                 (a.booking_id && a.booking_id.toLowerCase() === cleanQR) ||
-                (a.registration_id && a.registration_id.toLowerCase() === cleanQR)
+                (a.registration_id && a.registration_id.toLowerCase() === cleanQR) ||
+                (a.email && a.email.toLowerCase() === cleanQR) ||
+                (a.id && a.id.toLowerCase() === cleanQR)
             )
         );
         if (attendee) return attendee;
 
-        // 2. Parsed token match (strip prefix, file extension, or handle piped format)
+        // 2. Exact match on full name or phone number
+        attendee = db.attendees.find(a =>
+            a.event_id === eventId && (
+                (a.name && a.name.toLowerCase() === cleanQR) ||
+                (a.phone && a.phone.toLowerCase() === cleanQR)
+            )
+        );
+        if (attendee) return attendee;
+
+        // 3. Parsed token match (strip prefix, file extension, or handle piped format)
         if (cleanQR.includes('|') || cleanQR.includes('-') || cleanQR.includes('.')) {
             const stripped = cleanQR.replace(/\.(png|jpg|jpeg|webp|svg)$/i, '');
             attendee = db.attendees.find(a =>
                 a.event_id === eventId && (
                     (a.qr_identifier && a.qr_identifier.toLowerCase() === stripped) ||
                     (a.booking_id && a.booking_id.toLowerCase() === stripped) ||
+                    (a.email && a.email.toLowerCase() === stripped) ||
                     (stripped.includes(a.qr_identifier?.toLowerCase())) ||
                     (a.booking_id && stripped.includes(a.booking_id.toLowerCase()))
                 )
@@ -979,18 +1278,39 @@ export const OnePassDB = {
             if (attendee) return attendee;
         }
 
-        // 3. Fallback across all attendees if eventId has changed or was re-imported
+        // 4. Substring / partial search match on booking_id, name, email, phone, or qr_identifier
+        if (cleanQR.length >= 2) {
+            attendee = db.attendees.find(a =>
+                a.event_id === eventId && (
+                    (a.booking_id && a.booking_id.toLowerCase().includes(cleanQR)) ||
+                    (a.name && a.name.toLowerCase().includes(cleanQR)) ||
+                    (a.email && a.email.toLowerCase().includes(cleanQR)) ||
+                    (a.phone && a.phone.toLowerCase().includes(cleanQR)) ||
+                    (a.qr_identifier && a.qr_identifier.toLowerCase().includes(cleanQR))
+                )
+            );
+            if (attendee) return attendee;
+        }
+
+        // 5. Global fallback across all event attendees if eventId has changed or was re-imported
         attendee = db.attendees.find(a =>
             (a.qr_identifier && a.qr_identifier.toLowerCase() === cleanQR) ||
             (a.qr_token && a.qr_token.toLowerCase() === cleanQR) ||
-            (a.booking_id && a.booking_id.toLowerCase() === cleanQR)
+            (a.booking_id && a.booking_id.toLowerCase() === cleanQR) ||
+            (a.email && a.email.toLowerCase() === cleanQR) ||
+            (a.name && a.name.toLowerCase() === cleanQR) ||
+            (cleanQR.length >= 3 && (
+                (a.booking_id && a.booking_id.toLowerCase().includes(cleanQR)) ||
+                (a.name && a.name.toLowerCase().includes(cleanQR)) ||
+                (a.email && a.email.toLowerCase().includes(cleanQR))
+            ))
         );
         if (attendee) return attendee;
 
         return null;
     },
 
-    createAttendee(attendeeData) {
+    async createAttendee(attendeeData) {
         const db = loadDb();
         const attendee = {
             id: attendeeData.id || `att_${crypto.randomBytes(8).toString('hex')}`,
@@ -1019,12 +1339,13 @@ export const OnePassDB = {
             updated_at: new Date().toISOString()
         };
         db.attendees.push(attendee);
+        registerUpdatedAttendee(attendee);
         saveDb(db);
-        upsertToSupabaseDirect('onepass_attendees', attendee);
+        await upsertToSupabaseDirect('onepass_attendees', attendee);
         return attendee;
     },
 
-    batchCreateAttendees(eventId, attendeeList) {
+    async batchCreateAttendees(eventId, attendeeList) {
         const db = loadDb();
         const created = [];
         for (const data of attendeeList) {
@@ -1055,14 +1376,15 @@ export const OnePassDB = {
                 updated_at: new Date().toISOString()
             };
             db.attendees.push(attendee);
+            registerUpdatedAttendee(attendee);
             created.push(attendee);
         }
         saveDb(db);
-        upsertToSupabaseDirect('onepass_attendees', created);
+        await upsertToSupabaseDirect('onepass_attendees', created);
         return created;
     },
 
-    allocateCounters(eventId, rules = []) {
+    async allocateCounters(eventId, rules = []) {
         const db = loadDb();
         const eventAttendees = db.attendees.filter(a => a.event_id === eventId);
         if (eventAttendees.length === 0) return { allocated_count: 0, counters: [] };
@@ -1127,6 +1449,7 @@ export const OnePassDB = {
                     counterStats[assignedCounterName].pending++;
                 }
 
+                registerUpdatedAttendee(attendee);
                 updated.push(attendee);
                 ruleMaxCounter = Math.max(ruleMaxCounter, assignedCounterNum);
             }
@@ -1137,7 +1460,7 @@ export const OnePassDB = {
         }
 
         saveDb(db);
-        upsertToSupabaseDirect('onepass_attendees', updated);
+        await upsertToSupabaseDirect('onepass_attendees', updated);
 
         return {
             allocated_count: updated.length,
@@ -1171,7 +1494,7 @@ export const OnePassDB = {
         return Object.values(stats);
     },
 
-    clearCounters(eventId) {
+    async clearCounters(eventId) {
         const db = loadDb();
         const attendees = db.attendees.filter(a => a.event_id === eventId);
         const updated = [];
@@ -1180,14 +1503,15 @@ export const OnePassDB = {
             a.counter_number = null;
             a.counter_category = null;
             a.updated_at = new Date().toISOString();
+            registerUpdatedAttendee(a);
             updated.push(a);
         }
         saveDb(db);
-        upsertToSupabaseDirect('onepass_attendees', updated);
+        await upsertToSupabaseDirect('onepass_attendees', updated);
         return { cleared_count: updated.length };
     },
 
-    updateAttendee(id, updates) {
+    async updateAttendee(id, updates) {
         const db = loadDb();
         const index = db.attendees.findIndex(a => a.id === id);
         if (index === -1) return null;
@@ -1196,63 +1520,99 @@ export const OnePassDB = {
             ...updates,
             updated_at: new Date().toISOString()
         };
+        registerUpdatedAttendee(db.attendees[index]);
         saveDb(db);
-        upsertToSupabaseDirect('onepass_attendees', db.attendees[index]);
+        await upsertToSupabaseDirect('onepass_attendees', db.attendees[index]);
         return db.attendees[index];
     },
 
     async deleteAttendee(id, actorName = 'Admin', actorRole = 'ADMIN') {
         const db = loadDb();
-        const existing = db.attendees.find(a => a.id === id);
+        const existing = (db.attendees || []).find(a => a.id === id || a.booking_id === id || a.qr_identifier === id);
         if (!existing) return false;
 
-        const eventId = existing.event_id;
-        db.attendees = db.attendees.filter(a => a.id !== id);
-        db.resource_claims = (db.resource_claims || []).filter(c => c.attendee_id !== id);
-        db.track_access_logs = (db.track_access_logs || []).filter(l => l.attendee_id !== id);
-        db.workshop_access_logs = (db.workshop_access_logs || []).filter(l => l.attendee_id !== id);
+        const targetId = existing.id;
+        const targetBookingId = existing.booking_id;
+        const targetQr = existing.qr_identifier;
+        const eventId = existing.event_id || 'GLOBAL';
 
         const auditEntry = {
             id: `aud_${crypto.randomBytes(6).toString('hex')}`,
-            event_id: eventId || 'GLOBAL',
+            event_id: eventId,
             actor_name: actorName,
             actor_role: actorRole,
             action: 'DELETE_ATTENDEE',
             entity_type: 'ATTENDEE',
-            entity_id: id,
+            entity_id: targetId,
             metadata: {
                 deleted_attendee_name: existing.name,
                 deleted_attendee_email: existing.email,
-                deleted_booking_id: existing.booking_id
+                deleted_booking_id: targetBookingId,
+                deleted_qr_identifier: targetQr,
+                deleted_ids: [targetId, targetBookingId, targetQr].filter(Boolean)
             },
             timestamp: new Date().toISOString(),
             result: 'SUCCESS'
         };
+
+        // ═══════════════════════════════════════════════════════════════════
+        // LAYER 1: SUPABASE REMOTE CLOUD DELETE (Child rows first -> Parent)
+        // ═══════════════════════════════════════════════════════════════════
+        try {
+            const allIdKeys = [targetId, targetBookingId, targetQr].filter(Boolean);
+            await deleteFromSupabaseDirect('onepass_resource_claims', targetId, 'attendee_id');
+            await deleteFromSupabaseDirect('onepass_track_access_logs', targetId, 'attendee_id');
+            await deleteFromSupabaseDirect('onepass_workshop_access_logs', targetId, 'attendee_id');
+            await deleteFromSupabaseDirect('onepass_attendees', allIdKeys, 'id');
+            if (targetBookingId) {
+                await deleteFromSupabaseDirect('onepass_attendees', targetBookingId, 'booking_id');
+            }
+            if (targetQr) {
+                await deleteFromSupabaseDirect('onepass_attendees', targetQr, 'qr_identifier');
+            }
+            await upsertToSupabaseDirect('onepass_audit_logs', auditEntry);
+        } catch (cloudErr) {
+            console.warn('[OnePass DB] Supabase delete warning:', cloudErr.message);
+        }
+
+        // ═══════════════════════════════════════════════════════════════════
+        // LAYER 2: IN-MEMORY CACHE DELETE + PERSISTENT TOMBSTONE REGISTRATION
+        // ═══════════════════════════════════════════════════════════════════
+        registerDeletedAttendeeIds([targetId, targetBookingId, targetQr]);
+        db.attendees = (db.attendees || []).filter(a => a.id !== targetId && a.booking_id !== targetBookingId && a.qr_identifier !== targetQr);
+        db.resource_claims = (db.resource_claims || []).filter(c => c.attendee_id !== targetId);
+        db.track_access_logs = (db.track_access_logs || []).filter(l => l.attendee_id !== targetId);
+        db.workshop_access_logs = (db.workshop_access_logs || []).filter(l => l.attendee_id !== targetId);
         if (!Array.isArray(db.audit_logs)) db.audit_logs = [];
         db.audit_logs.unshift(auditEntry);
+        if (!Array.isArray(db.deleted_attendee_ids)) db.deleted_attendee_ids = [];
+        db.deleted_attendee_ids.push(targetId, targetBookingId, targetQr);
 
+        // ═══════════════════════════════════════════════════════════════════
+        // LAYER 3: LOCAL JSON SNAPSHOT WRITE
+        // ═══════════════════════════════════════════════════════════════════
         saveDb(db);
-        await deleteFromSupabaseDirect('onepass_attendees', id);
-        await deleteFromSupabaseDirect('onepass_resource_claims', { attendee_id: id });
-        await deleteFromSupabaseDirect('onepass_track_access_logs', { attendee_id: id });
-        await deleteFromSupabaseDirect('onepass_workshop_access_logs', { attendee_id: id });
-        await upsertToSupabaseDirect('onepass_audit_logs', auditEntry);
         return true;
     },
 
     async batchDeleteAttendees(attendeeIds, actorName = 'Admin', actorRole = 'ADMIN') {
         if (!Array.isArray(attendeeIds) || attendeeIds.length === 0) return 0;
         const db = loadDb();
-        const idsSet = new Set(attendeeIds);
-        const deletedAttendees = db.attendees.filter(a => idsSet.has(a.id));
-        const initialCount = db.attendees.length;
+        const inputSet = new Set(attendeeIds.map(x => String(x).trim()));
+        const deletedAttendees = (db.attendees || []).filter(a => 
+            inputSet.has(a.id) || (a.booking_id && inputSet.has(a.booking_id)) || (a.qr_identifier && inputSet.has(a.qr_identifier))
+        );
+        const initialCount = (db.attendees || []).length;
 
-        db.attendees = db.attendees.filter(a => !idsSet.has(a.id));
-        db.resource_claims = (db.resource_claims || []).filter(c => !idsSet.has(c.attendee_id));
-        db.track_access_logs = (db.track_access_logs || []).filter(l => !idsSet.has(l.attendee_id));
-        db.workshop_access_logs = (db.workshop_access_logs || []).filter(l => !idsSet.has(l.attendee_id));
-
+        const allDeletedIds = new Set(attendeeIds);
+        for (const att of deletedAttendees) {
+            if (att.id) allDeletedIds.add(att.id);
+            if (att.booking_id) allDeletedIds.add(att.booking_id);
+            if (att.qr_identifier) allDeletedIds.add(att.qr_identifier);
+        }
+        const allIdsArray = Array.from(allDeletedIds);
         const eventId = deletedAttendees[0]?.event_id || 'GLOBAL';
+
         const auditEntry = {
             id: `aud_${crypto.randomBytes(6).toString('hex')}`,
             event_id: eventId,
@@ -1260,20 +1620,51 @@ export const OnePassDB = {
             actor_role: actorRole,
             action: 'BATCH_DELETE_ATTENDEES',
             entity_type: 'ATTENDEE',
-            entity_id: `batch_${attendeeIds.length}`,
+            entity_id: `batch_${allIdsArray.length}`,
             metadata: {
                 deleted_count: deletedAttendees.length,
-                deleted_ids: attendeeIds.slice(0, 10)
+                deleted_ids: allIdsArray
             },
             timestamp: new Date().toISOString(),
             result: 'SUCCESS'
         };
+
+        // ═══════════════════════════════════════════════════════════════════
+        // LAYER 1: SUPABASE REMOTE CLOUD DELETE (Child rows first -> Parent)
+        // ═══════════════════════════════════════════════════════════════════
+        try {
+            await deleteFromSupabaseDirect('onepass_resource_claims', allIdsArray, 'attendee_id');
+            await deleteFromSupabaseDirect('onepass_track_access_logs', allIdsArray, 'attendee_id');
+            await deleteFromSupabaseDirect('onepass_workshop_access_logs', allIdsArray, 'attendee_id');
+            await deleteFromSupabaseDirect('onepass_attendees', allIdsArray, 'id');
+            await deleteFromSupabaseDirect('onepass_attendees', allIdsArray, 'booking_id');
+            await deleteFromSupabaseDirect('onepass_attendees', allIdsArray, 'qr_identifier');
+            await upsertToSupabaseDirect('onepass_audit_logs', auditEntry);
+        } catch (cloudErr) {
+            console.warn('[OnePass DB] Supabase batch delete warning:', cloudErr.message);
+        }
+
+        // ═══════════════════════════════════════════════════════════════════
+        // LAYER 2: IN-MEMORY CACHE DELETE + PERSISTENT TOMBSTONE REGISTRATION
+        // ═══════════════════════════════════════════════════════════════════
+        registerDeletedAttendeeIds(allIdsArray);
+        db.attendees = (db.attendees || []).filter(a => 
+            !allDeletedIds.has(a.id) && 
+            (!a.booking_id || !allDeletedIds.has(a.booking_id)) && 
+            (!a.qr_identifier || !allDeletedIds.has(a.qr_identifier))
+        );
+        db.resource_claims = (db.resource_claims || []).filter(c => !allDeletedIds.has(c.attendee_id));
+        db.track_access_logs = (db.track_access_logs || []).filter(l => !allDeletedIds.has(l.attendee_id));
+        db.workshop_access_logs = (db.workshop_access_logs || []).filter(l => !allDeletedIds.has(l.attendee_id));
         if (!Array.isArray(db.audit_logs)) db.audit_logs = [];
         db.audit_logs.unshift(auditEntry);
+        if (!Array.isArray(db.deleted_attendee_ids)) db.deleted_attendee_ids = [];
+        db.deleted_attendee_ids.push(...allIdsArray);
 
+        // ═══════════════════════════════════════════════════════════════════
+        // LAYER 3: LOCAL JSON SNAPSHOT WRITE
+        // ═══════════════════════════════════════════════════════════════════
         saveDb(db);
-        await deleteFromSupabaseDirect('onepass_attendees', attendeeIds);
-        await upsertToSupabaseDirect('onepass_audit_logs', auditEntry);
         return initialCount - db.attendees.length;
     },
 
@@ -1390,9 +1781,10 @@ export const OnePassDB = {
             if (!Array.isArray(db.audit_logs)) db.audit_logs = [];
             db.audit_logs.unshift(auditEntry);
 
+            registerUpdatedAttendee(db.attendees[attendeeIndex]);
             saveDb(db);
-            upsertToSupabaseDirect('onepass_attendees', db.attendees[attendeeIndex]);
-            upsertToSupabaseDirect('onepass_audit_logs', auditEntry);
+            await upsertToSupabaseDirect('onepass_attendees', db.attendees[attendeeIndex]);
+            await upsertToSupabaseDirect('onepass_audit_logs', auditEntry);
 
             return {
                 success: true,
@@ -1461,6 +1853,20 @@ export const OnePassDB = {
                 updated_at: now
             };
 
+            // ── CLEAR FOOD & SWAG RESOURCE CLAIMS for this attendee ──────────
+            // This ensures lunch and swag kit counts drop when un-checking in
+            if (!Array.isArray(db.resource_claims)) db.resource_claims = [];
+            const removedClaimIds = db.resource_claims
+                .filter(c => c.attendee_id === prev.id || c.booking_id === prev.booking_id || c.qr_identifier === prev.qr_identifier)
+                .map(c => c.id);
+            db.resource_claims = db.resource_claims.filter(
+                c => c.attendee_id !== prev.id && c.booking_id !== prev.booking_id && c.qr_identifier !== prev.qr_identifier
+            );
+            if (removedClaimIds.length > 0) {
+                await deleteFromSupabaseDirect('onepass_resource_claims', removedClaimIds);
+            }
+            // ─────────────────────────────────────────────────────────────────
+
             const auditEntry = {
                 id: `aud_${crypto.randomBytes(6).toString('hex')}`,
                 event_id: eventId,
@@ -1475,6 +1881,7 @@ export const OnePassDB = {
                     previous_status: prev.check_in_status,
                     previous_track: prev.assigned_track_id,
                     previous_workshop: prev.assigned_workshop_id,
+                    cleared_claims: removedClaimIds.length,
                     uncheck_in_by: actorName
                 },
                 timestamp: now,
@@ -1483,15 +1890,16 @@ export const OnePassDB = {
             if (!Array.isArray(db.audit_logs)) db.audit_logs = [];
             db.audit_logs.unshift(auditEntry);
 
+            registerUpdatedAttendee(db.attendees[attendeeIndex]);
             saveDb(db);
-            upsertToSupabaseDirect('onepass_attendees', db.attendees[attendeeIndex]);
-            upsertToSupabaseDirect('onepass_audit_logs', auditEntry);
+            await upsertToSupabaseDirect('onepass_attendees', db.attendees[attendeeIndex]);
+            await upsertToSupabaseDirect('onepass_audit_logs', auditEntry);
 
             const profile = this.getAttendeeProfile(eventId, db.attendees[attendeeIndex].id) || db.attendees[attendeeIndex];
 
             return {
                 success: true,
-                message: `${prev.name} has been successfully un-checked in.`,
+                message: `${prev.name} has been successfully un-checked in. ${removedClaimIds.length > 0 ? `(${removedClaimIds.length} food/swag claim(s) also cleared)` : ''}`,
                 attendee: profile
             };
         });
@@ -1559,6 +1967,18 @@ export const OnePassDB = {
                     updated_at: now
                 };
 
+                // Clear food & swag resource claims for this attendee
+                if (!Array.isArray(db.resource_claims)) db.resource_claims = [];
+                const removedIds = db.resource_claims
+                    .filter(c => c.attendee_id === prev.id || c.booking_id === prev.booking_id)
+                    .map(c => c.id);
+                db.resource_claims = db.resource_claims.filter(
+                    c => c.attendee_id !== prev.id && c.booking_id !== prev.booking_id
+                );
+                if (removedIds.length > 0) {
+                    deleteFromSupabaseDirect('onepass_resource_claims', removedIds);
+                }
+
                 const auditEntry = {
                     id: `aud_${crypto.randomBytes(6).toString('hex')}`,
                     event_id: eventId,
@@ -1573,6 +1993,7 @@ export const OnePassDB = {
                         previous_status: prev.check_in_status,
                         previous_track: prev.assigned_track_id,
                         previous_workshop: prev.assigned_workshop_id,
+                        cleared_claims: removedIds.length,
                         uncheck_in_by: actorName,
                         bulk: true
                     },
@@ -1588,8 +2009,8 @@ export const OnePassDB = {
             }
 
             saveDb(db);
-            upsertToSupabaseDirect('onepass_attendees', updatedAttendees);
-            upsertToSupabaseDirect('onepass_audit_logs', auditEntries);
+            await upsertToSupabaseDirect('onepass_attendees', updatedAttendees);
+            await upsertToSupabaseDirect('onepass_audit_logs', auditEntries);
 
             return {
                 success: true,
@@ -1661,8 +2082,8 @@ export const OnePassDB = {
             }
 
             saveDb(db);
-            upsertToSupabaseDirect('onepass_attendees', updatedAttendees);
-            upsertToSupabaseDirect('onepass_audit_logs', auditEntries);
+            await upsertToSupabaseDirect('onepass_attendees', updatedAttendees);
+            await upsertToSupabaseDirect('onepass_audit_logs', auditEntries);
 
             return {
                 success: true,
@@ -1673,7 +2094,7 @@ export const OnePassDB = {
         });
     },
 
-    // TRACK ACCESS VERIFICATION & LOGGING
+    // TRACK ACCESS VERIFICATION & LOGGING (WITH DIRECT CHECK-IN & SINGLE LOCATION ENFORCEMENT)
     async recordTrackAccess({ eventId, qrToken, trackId, volunteerId, volunteerName }) {
         const db = loadDb();
         const attendee = this.getAttendeeByQR(eventId, qrToken);
@@ -1692,7 +2113,52 @@ export const OnePassDB = {
             };
         }
 
+        // If attendee is NOT checked in yet -> DIRECTLY CHECK THEM IN to this Track!
         if (attendee.check_in_status !== 'CHECKED_IN') {
+            const checkInRes = await this.atomicCheckIn({
+                eventId,
+                attendeeId: attendee.id,
+                trackId: track.id,
+                sessionType: 'TRACK',
+                volunteerId,
+                actorName: volunteerName || 'Gate Scanner'
+            });
+
+            if (!checkInRes.success) {
+                return {
+                    granted: false,
+                    code: checkInRes.code,
+                    message: checkInRes.message,
+                    attendee
+                };
+            }
+
+            const logEntry = {
+                id: `tal_${crypto.randomBytes(6).toString('hex')}`,
+                event_id: eventId,
+                attendee_id: attendee.id,
+                track_id: trackId,
+                volunteer_id: volunteerId,
+                timestamp: now,
+                result: 'GRANTED',
+                reason: 'Checked in directly at General Session gate.'
+            };
+            if (!Array.isArray(db.track_access_logs)) db.track_access_logs = [];
+            db.track_access_logs.unshift(logEntry);
+            saveDb(db);
+
+            return {
+                granted: true,
+                code: 'CHECKED_IN_AND_GRANTED',
+                message: `Checked in & access granted to ${track.name}.`,
+                attendee: checkInRes.attendee,
+                track
+            };
+        }
+
+        // If ALREADY checked in elsewhere -> BLOCK duplicate check-in / wrong room
+        if (attendee.assigned_workshop_id) {
+            const assignedWorkshop = db.workshops.find(w => w.id === attendee.assigned_workshop_id);
             const logEntry = {
                 id: `tal_${crypto.randomBytes(6).toString('hex')}`,
                 event_id: eventId,
@@ -1701,7 +2167,7 @@ export const OnePassDB = {
                 volunteer_id: volunteerId,
                 timestamp: now,
                 result: 'DENIED',
-                reason: 'Attendee has not checked in at the main gate.'
+                reason: `Already checked in to Workshop: "${assignedWorkshop ? assignedWorkshop.name : 'Workshop'}".`
             };
             if (!Array.isArray(db.track_access_logs)) db.track_access_logs = [];
             db.track_access_logs.unshift(logEntry);
@@ -1709,25 +2175,13 @@ export const OnePassDB = {
 
             return {
                 granted: false,
-                code: 'NOT_CHECKED_IN',
-                message: 'Attendee has not checked in at the main gate.',
-                attendee
-            };
-        }
-
-        // If enrolled in a workshop instead of a track
-        if (attendee.assigned_workshop_id && !attendee.assigned_track_id) {
-            const assignedWorkshop = db.workshops.find(w => w.id === attendee.assigned_workshop_id);
-            return {
-                granted: false,
-                code: 'ENROLLED_IN_WORKSHOP',
-                message: `Access denied. Attendee is enrolled in Workshop: "${assignedWorkshop ? assignedWorkshop.name : 'Workshop'}" instead of Track.`,
+                code: 'ALREADY_CHECKED_IN_ELSEWHERE',
+                message: `Access denied. Attendee is already checked in to Workshop: "${assignedWorkshop ? assignedWorkshop.name : 'Workshop'}" and cannot check in at another place.`,
                 attendee,
                 assigned_workshop: assignedWorkshop
             };
         }
 
-        // If assigned to a different track
         if (attendee.assigned_track_id && attendee.assigned_track_id !== trackId) {
             const assignedTrack = db.tracks.find(t => t.id === attendee.assigned_track_id);
             const logEntry = {
@@ -1738,7 +2192,7 @@ export const OnePassDB = {
                 volunteer_id: volunteerId,
                 timestamp: now,
                 result: 'DENIED',
-                reason: `Assigned to ${assignedTrack ? assignedTrack.name : 'another track'}.`
+                reason: `Already checked in to ${assignedTrack ? assignedTrack.name : 'another track'}.`
             };
             if (!Array.isArray(db.track_access_logs)) db.track_access_logs = [];
             db.track_access_logs.unshift(logEntry);
@@ -1747,13 +2201,13 @@ export const OnePassDB = {
             return {
                 granted: false,
                 code: 'WRONG_TRACK',
-                message: `Access denied. Attendee is assigned to ${assignedTrack ? assignedTrack.name : 'another track'}.`,
+                message: `Access denied. Attendee is already checked in to ${assignedTrack ? assignedTrack.name : 'another track'} and cannot check in at another place.`,
                 attendee,
                 assigned_track: assignedTrack
             };
         }
 
-        // Access Granted
+        // Access Granted for already checked-in attendee to this same track
         const logEntry = {
             id: `tal_${crypto.randomBytes(6).toString('hex')}`,
             event_id: eventId,
@@ -1770,14 +2224,15 @@ export const OnePassDB = {
 
         return {
             granted: true,
-            code: 'ACCESS_GRANTED',
-            message: `Access granted to ${track.name}.`,
+            already_checked_in: true,
+            code: 'ALREADY_CHECKED_IN',
+            message: `Attendee is already checked in to ${track.name}. Access re-verified & granted.`,
             attendee,
             track
         };
     },
 
-    // WORKSHOP ACCESS VERIFICATION & LOGGING
+    // WORKSHOP ACCESS VERIFICATION & LOGGING (WITH DIRECT CHECK-IN & SINGLE LOCATION ENFORCEMENT)
     async recordWorkshopAccess({ eventId, qrToken, workshopId, volunteerId, volunteerName }) {
         const db = loadDb();
         const attendee = this.getAttendeeByQR(eventId, qrToken);
@@ -1792,34 +2247,67 @@ export const OnePassDB = {
             return { granted: false, code: 'INVALID_QR', message: 'QR code not recognized.' };
         }
 
+        // If attendee is NOT checked in yet -> DIRECTLY CHECK THEM IN to this Workshop!
         if (attendee.check_in_status !== 'CHECKED_IN') {
+            const checkInRes = await this.atomicCheckIn({
+                eventId,
+                attendeeId: attendee.id,
+                workshopId: workshop.id,
+                sessionType: 'WORKSHOP',
+                volunteerId,
+                actorName: volunteerName || 'Gate Scanner'
+            });
+
+            if (!checkInRes.success) {
+                return {
+                    granted: false,
+                    code: checkInRes.code,
+                    message: checkInRes.message,
+                    attendee
+                };
+            }
+
+            const logEntry = {
+                id: `wal_${crypto.randomBytes(6).toString('hex')}`,
+                event_id: eventId,
+                attendee_id: attendee.id,
+                workshop_id: workshopId,
+                volunteer_id: volunteerId,
+                timestamp: now,
+                result: 'GRANTED'
+            };
+            if (!Array.isArray(db.workshop_access_logs)) db.workshop_access_logs = [];
+            db.workshop_access_logs.unshift(logEntry);
+            saveDb(db);
+
             return {
-                granted: false,
-                code: 'NOT_CHECKED_IN',
-                message: 'Attendee has not checked in at the main gate.',
-                attendee
+                granted: true,
+                already_checked_in: false,
+                code: 'CHECKED_IN_AND_GRANTED',
+                message: `Checked in & access granted to ${workshop.name}.`,
+                attendee: checkInRes.attendee,
+                workshop
             };
         }
 
-        // If enrolled in a track instead of a workshop
-        if (attendee.assigned_track_id && !attendee.assigned_workshop_id) {
+        // If ALREADY checked in elsewhere -> BLOCK duplicate check-in / wrong room
+        if (attendee.assigned_track_id) {
             const assignedTrack = db.tracks.find(t => t.id === attendee.assigned_track_id);
             return {
                 granted: false,
                 code: 'ENROLLED_IN_TRACK',
-                message: `Access denied. Attendee is assigned to Track: "${assignedTrack ? assignedTrack.name : 'Track'}" instead of Workshop.`,
+                message: `Access denied. Attendee is already checked in to Track: "${assignedTrack ? assignedTrack.name : 'Track'}" and cannot check in at another place.`,
                 attendee,
                 assigned_track: assignedTrack
             };
         }
 
-        // If assigned to a different workshop
         if (attendee.assigned_workshop_id && attendee.assigned_workshop_id !== workshopId) {
             const assignedWk = db.workshops.find(w => w.id === attendee.assigned_workshop_id);
             return {
                 granted: false,
                 code: 'WRONG_WORKSHOP',
-                message: `Access denied. Attendee is assigned to Workshop: "${assignedWk ? assignedWk.name : 'another workshop'}".`,
+                message: `Access denied. Attendee is already checked in to Workshop: "${assignedWk ? assignedWk.name : 'another workshop'}" and cannot check in at another place.`,
                 attendee,
                 assigned_workshop: assignedWk
             };
@@ -1840,8 +2328,9 @@ export const OnePassDB = {
 
         return {
             granted: true,
-            code: 'ACCESS_GRANTED',
-            message: `Access granted to ${workshop.name}.`,
+            already_checked_in: true,
+            code: 'ALREADY_CHECKED_IN',
+            message: `Attendee is already checked in to ${workshop.name}. Access re-verified & granted.`,
             attendee,
             workshop
         };
@@ -1863,11 +2352,11 @@ export const OnePassDB = {
                 return { success: false, code: 'INVALID_QR', message: 'QR code not recognized in this event.' };
             }
 
-            if (attendee.check_in_status !== 'CHECKED_IN') {
+            if (attendee.check_in_status !== 'CHECKED_IN' || (!attendee.assigned_track_id && !attendee.assigned_workshop_id)) {
                 return {
                     success: false,
-                    code: 'NOT_CHECKED_IN',
-                    message: 'Attendee has not checked in to the event.',
+                    code: 'NOT_CHECKED_IN_TO_TRACK_OR_WORKSHOP',
+                    message: `Attendee "${attendee.name}" must first be checked in to a Track or Workshop session before claiming ${resource.name || 'food/swag'}.`,
                     attendee
                 };
             }
@@ -1935,8 +2424,8 @@ export const OnePassDB = {
             db.audit_logs.unshift(auditEntry);
 
             saveDb(db);
-            upsertToSupabaseDirect('onepass_resource_claims', newClaim);
-            upsertToSupabaseDirect('onepass_audit_logs', auditEntry);
+            await upsertToSupabaseDirect('onepass_resource_claims', newClaim);
+            await upsertToSupabaseDirect('onepass_audit_logs', auditEntry);
 
             return {
                 success: true,
@@ -1987,7 +2476,7 @@ export const OnePassDB = {
     },
 
     // ADMIN OVERRIDE
-    adminOverride({ eventId, attendeeId, updates, adminId, adminName, reason }) {
+    async adminOverride({ eventId, attendeeId, updates, adminId, adminName, reason }) {
         const db = loadDb();
         const index = db.attendees.findIndex(a => a.id === attendeeId && a.event_id === eventId);
         if (index === -1) throw new Error('Attendee not found');
@@ -2026,8 +2515,8 @@ export const OnePassDB = {
         db.audit_logs.unshift(auditEntry);
 
         saveDb(db);
-        upsertToSupabaseDirect('onepass_attendees', db.attendees[index]);
-        upsertToSupabaseDirect('onepass_audit_logs', auditEntry);
+        await upsertToSupabaseDirect('onepass_attendees', db.attendees[index]);
+        await upsertToSupabaseDirect('onepass_audit_logs', auditEntry);
         return db.attendees[index];
     },
 

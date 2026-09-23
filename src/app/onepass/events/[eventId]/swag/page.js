@@ -3,7 +3,7 @@
 import React, { useEffect, useState } from 'react';
 import { useParams } from 'next/navigation';
 import {
-    Award, Camera, CheckCircle2, AlertTriangle, XCircle, Plus,
+    Award, Camera, CheckCircle2, AlertTriangle, XCircle, Plus, Search,
     RefreshCw, Sparkles, Package, Gift, Edit2, Trash2, X
 } from 'lucide-react';
 import QRScannerModal from '@/components/onepass/QRScannerModal';
@@ -24,6 +24,31 @@ export default function SwagManagementPage() {
     const [manualCode, setManualCode] = useState('');
     const [claiming, setClaiming] = useState(false);
     const [claimResult, setClaimResult] = useState(null);
+
+    // Live attendee search state as user types
+    const [searchResults, setSearchResults] = useState([]);
+    const [isSearching, setIsSearching] = useState(false);
+
+    useEffect(() => {
+        if (!manualCode || manualCode.trim().length < 2) {
+            setSearchResults([]);
+            return;
+        }
+        const timer = setTimeout(async () => {
+            setIsSearching(true);
+            try {
+                const query = manualCode.trim();
+                const res = await fetch(`/api/onepass/attendees/search?eventId=${eventId}&q=${encodeURIComponent(query)}`);
+                const data = await res.json();
+                setSearchResults(data.attendees || []);
+            } catch (e) {
+                console.error(e);
+            } finally {
+                setIsSearching(false);
+            }
+        }, 250);
+        return () => clearTimeout(timer);
+    }, [manualCode, eventId]);
 
     // Create & Edit Modals
     const [createModalOpen, setCreateModalOpen] = useState(false);
@@ -58,9 +83,17 @@ export default function SwagManagementPage() {
         fetchSwagResources();
     }, [eventId]);
 
+    const lastScanRef = React.useRef({ code: '', time: 0 });
+
     const handleClaimScan = async (qrInput) => {
         const clean = parseScannedQR(qrInput || manualCode);
         if (!clean || !selectedResourceId) return;
+
+        const now = Date.now();
+        if (claiming || (lastScanRef.current.code === clean && now - lastScanRef.current.time < 3000)) {
+            return;
+        }
+        lastScanRef.current = { code: clean, time: now };
 
         setClaiming(true);
         setClaimResult(null);
@@ -91,7 +124,6 @@ export default function SwagManagementPage() {
             });
         } finally {
             setClaiming(false);
-            setScannerOpen(false);
         }
     };
 
@@ -280,35 +312,70 @@ export default function SwagManagementPage() {
                     <button
                         onClick={() => setScannerOpen(true)}
                         disabled={!currentResource}
-                        className="flex items-center space-x-2 px-8 py-4 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-neutral-950 font-extrabold text-sm rounded-2xl transition shadow-xl shadow-emerald-500/20 hover:scale-105"
+                        className="flex items-center space-x-2 px-8 py-4 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-neutral-950 font-extrabold text-sm rounded-2xl transition shadow-xl hover:scale-105 cursor-pointer"
                     >
                         <Camera className="w-5 h-5 stroke-[2.5]" />
                         <span>Open Swag Camera Scanner</span>
                     </button>
                 </div>
 
+                {/* Modal QR Scanner Popup */}
+                <QRScannerModal
+                    isOpen={scannerOpen}
+                    onClose={() => setScannerOpen(false)}
+                    onScan={(decoded) => handleClaimScan(decoded)}
+                    title={`Scan for ${currentResource?.name || 'Swag Kit'}`}
+                />
+
+                {/* Manual Search & Verification */}
                 <form
                     onSubmit={(e) => {
                         e.preventDefault();
                         handleClaimScan(manualCode);
+                        setSearchResults([]);
                     }}
                     className="max-w-md mx-auto flex space-x-2 pt-2"
                 >
-                    <input
-                        type="text"
-                        placeholder="Scan or enter QR Code..."
-                        value={manualCode}
-                        onChange={(e) => setManualCode(e.target.value)}
-                        className="flex-1 bg-[#0C111D] border border-[#1a2540] rounded-xl px-4 py-2.5 text-xs text-white placeholder-slate-500 font-mono outline-none focus:border-emerald-500"
-                    />
+                    <div className="relative flex-1">
+                        <Search className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                        <input
+                            type="text"
+                            placeholder="Search by name, email, booking ID, or QR..."
+                            value={manualCode}
+                            onChange={(e) => setManualCode(e.target.value)}
+                            className="w-full bg-[#0C111D] border border-[#1a2540] rounded-xl pl-10 pr-4 py-2.5 text-xs text-white placeholder-slate-500 font-mono outline-none focus:border-emerald-500"
+                        />
+                    </div>
                     <button
                         type="submit"
                         disabled={!manualCode.trim() || claiming || !currentResource}
-                        className="px-5 py-2.5 bg-[#1a2540] hover:bg-[#0073BB] disabled:opacity-50 text-white rounded-xl text-xs font-semibold font-mono"
+                        className="px-5 py-2.5 bg-[#1a2540] hover:bg-emerald-500 hover:text-black disabled:opacity-50 text-white rounded-xl text-xs font-semibold font-mono"
                     >
                         Claim
                     </button>
                 </form>
+
+                {searchResults.length > 0 && (
+                    <div className="max-w-md mx-auto p-2 bg-[#0C111D] border border-[#1a2540] rounded-2xl space-y-1 max-h-56 overflow-y-auto text-left">
+                        {searchResults.map((att) => (
+                            <button
+                                key={att.id}
+                                onClick={() => {
+                                    handleClaimScan(att.booking_id || att.qr_identifier || att.email || att.name);
+                                    setSearchResults([]);
+                                    setManualCode(att.name || att.booking_id);
+                                }}
+                                className="w-full text-left p-2.5 hover:bg-[#1a2540] rounded-xl transition flex items-center justify-between text-xs"
+                            >
+                                <div>
+                                    <div className="font-bold text-white">{att.name}</div>
+                                    <div className="text-[11px] text-slate-400 font-mono">{att.email} • {att.booking_id}</div>
+                                </div>
+                                <span className="text-[10px] font-mono font-bold text-emerald-400">{att.check_in_status}</span>
+                            </button>
+                        ))}
+                    </div>
+                )}
             </div>
 
             {/* Claim Result Display */}
@@ -326,6 +393,14 @@ export default function SwagManagementPage() {
                                 <h3 className="text-3xl font-extrabold text-white">{claimResult.attendee?.name}</h3>
                                 <p className="text-xs text-slate-300 font-mono">{claimResult.resource?.name}</p>
                             </div>
+                            {(claimResult.attendee?.counter || claimResult.attendee?.counter_number) && (
+                                <div className="inline-flex items-center gap-2 px-4 py-2 bg-emerald-500/10 border border-emerald-500/30 rounded-xl">
+                                    <span className="text-[10px] font-mono text-slate-400 uppercase">🏷️ Counter:</span>
+                                    <span className="text-base font-black text-emerald-300">
+                                        {claimResult.attendee.counter || `Counter ${claimResult.attendee.counter_number}`}
+                                    </span>
+                                </div>
+                            )}
                         </div>
                     ) : claimResult.code === 'ALREADY_CLAIMED' ? (
                         <div className="p-8 bg-amber-950/40 border-2 border-amber-500 rounded-3xl text-center space-y-4 shadow-2xl">
@@ -491,12 +566,7 @@ export default function SwagManagementPage() {
                 </div>
             )}
 
-            <QRScannerModal
-                isOpen={scannerOpen}
-                onClose={() => setScannerOpen(false)}
-                onScan={(decoded) => handleClaimScan(decoded)}
-                title={`Scan for ${currentResource?.name || 'Swag Kit'}`}
-            />
+
         </div>
     );
 }
