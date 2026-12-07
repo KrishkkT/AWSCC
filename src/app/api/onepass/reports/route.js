@@ -30,23 +30,42 @@ export async function GET(req) {
         }
 
         const db = OnePassDB.getSnapshot();
-        const attendees = OnePassDB.getAttendees(eventId) || [];
-        const tracks = OnePassDB.getTracks(eventId) || [];
-        const workshops = OnePassDB.getWorkshops(eventId) || [];
-        const foodResources = OnePassDB.getResources(eventId, 'FOOD') || [];
-        const swagResources = OnePassDB.getResources(eventId, 'SWAG') || [];
-        const allResources = db.resources ? db.resources.filter(r => r.event_id === eventId) : [];
-        const resourceClaims = db.resource_claims ? db.resource_claims.filter(c => c.event_id === eventId) : [];
+        const [
+            attendees,
+            tracks,
+            workshops,
+            foodResources,
+            swagResources,
+            counterStats,
+            eventVolunteers,
+            users,
+            resourceClaims
+        ] = await Promise.all([
+            OnePassDB.getAttendees(eventId),
+            OnePassDB.getTracks(eventId),
+            OnePassDB.getWorkshops(eventId),
+            OnePassDB.getResources(eventId, 'FOOD'),
+            OnePassDB.getResources(eventId, 'SWAG'),
+            OnePassDB.getCounterStats(eventId),
+            OnePassDB.getEventVolunteers(eventId),
+            OnePassDB.getUsers(),
+            OnePassDB.getResourceClaims(eventId)
+        ]);
+
+        const allResources = [...foodResources, ...swagResources];
         const trackLogs = db.track_access_logs ? db.track_access_logs.filter(l => l.event_id === eventId) : [];
         const workshopLogs = db.workshop_access_logs ? db.workshop_access_logs.filter(l => l.event_id === eventId) : [];
         const auditLogs = db.audit_logs ? db.audit_logs.filter(l => l.event_id === eventId || l.event_id === 'GLOBAL') : [];
-        const eventVolunteers = OnePassDB.getEventVolunteers(eventId) || [];
-        const counterStats = OnePassDB.getCounterStats(eventId) || [];
+        const volunteersList = Array.isArray(eventVolunteers) ? eventVolunteers : [];
+        const usersList = Array.isArray(users) ? users : [];
+        const claimsList = Array.isArray(resourceClaims) ? resourceClaims : [];
 
         const timestampStr = new Date().toISOString().replace(/[:.]/g, '-');
         const eventSafeName = (event.name || 'Event').replace(/\s+/g, '_');
 
-        // Helper functions to build clean datasets
+        // ═══════════════════════════════════════════════════════════════════
+        // HELPER FUNCTIONS FOR DETAILED DATASETS
+        // ═══════════════════════════════════════════════════════════════════
         const getMasterAttendeeRows = () => attendees.map((a, idx) => {
             const trk = tracks.find(t => t.id === a.assigned_track_id);
             const wk = workshops.find(w => w.id === a.assigned_workshop_id);
@@ -77,12 +96,12 @@ export async function GET(req) {
                 const wk = workshops.find(w => w.id === a.assigned_workshop_id);
                 return {
                     'S.No': idx + 1,
-                    'Full Name': a.name,
-                    'Email Address': a.email,
+                    'Full Name': a.name || '',
+                    'Email Address': a.email || '',
                     'Phone': a.phone || '',
                     'Ticket Type': a.ticket_type || 'Attendee',
-                    'Booking ID': a.booking_id,
-                    'QR Code': a.qr_identifier,
+                    'Booking ID': a.booking_id || '',
+                    'QR Code': a.qr_identifier || '',
                     'Badge Counter': a.counter || 'Unassigned',
                     'Counter Box #': a.counter_number || '',
                     'Check-in Time': a.check_in_time ? new Date(a.check_in_time).toLocaleString() : '',
@@ -92,15 +111,17 @@ export async function GET(req) {
             });
         };
 
-        const getTrackRows = () => tracks.map((t, idx) => {
+        const getTrackSummaryRows = () => tracks.map((t, idx) => {
             const occ = attendees.filter(a => a.check_in_status === 'CHECKED_IN' && a.assigned_track_id === t.id).length;
+            const assignedTotal = attendees.filter(a => a.assigned_track_id === t.id).length;
             const cap = t.capacity || 150;
             const rate = cap > 0 ? ((occ / cap) * 100).toFixed(1) : '0.0';
             return {
                 'S.No': idx + 1,
-                'Track Name': t.name,
+                'Track Name': t.name || '',
                 'Description': t.description || '',
                 'Maximum Capacity': cap,
+                'Total Assigned': assignedTotal,
                 'Checked-In Occupancy': occ,
                 'Remaining Available Seats': Math.max(0, cap - occ),
                 'Occupancy Rate': `${rate}%`,
@@ -108,64 +129,124 @@ export async function GET(req) {
             };
         });
 
-        const getWorkshopRows = () => workshops.map((w, idx) => {
+        const getTrackAttendeeRows = (specificTrackId = null) => {
+            let filtered = attendees;
+            if (specificTrackId) {
+                filtered = attendees.filter(a => a.assigned_track_id === specificTrackId);
+            } else {
+                filtered = attendees.filter(a => !!a.assigned_track_id);
+            }
+            return filtered.map((a, idx) => {
+                const trk = tracks.find(t => t.id === a.assigned_track_id);
+                return {
+                    'S.No': idx + 1,
+                    'Attendee Name': a.name || '',
+                    'Email Address': a.email || '',
+                    'Phone Number': a.phone || '',
+                    'Ticket Type': a.ticket_type || 'Attendee',
+                    'Booking ID': a.booking_id || '',
+                    'QR Identifier': a.qr_identifier || '',
+                    'Badge Counter': a.counter || 'Unassigned',
+                    'Counter Box #': a.counter_number || '',
+                    'Assigned Track': trk ? trk.name : (a.assigned_track_id || 'None'),
+                    'Check-in Status': a.check_in_status || 'NOT_CHECKED_IN',
+                    'Check-in Time': a.check_in_time ? new Date(a.check_in_time).toLocaleString() : 'Not Checked In',
+                    'Checked In By': a.checked_in_by_name || 'N/A'
+                };
+            });
+        };
+
+        const getWorkshopSummaryRows = () => workshops.map((w, idx) => {
             const occ = attendees.filter(a => a.check_in_status === 'CHECKED_IN' && a.assigned_workshop_id === w.id).length;
+            const assignedTotal = attendees.filter(a => a.assigned_workshop_id === w.id).length;
             const cap = w.capacity || 30;
             const rate = cap > 0 ? ((occ / cap) * 100).toFixed(1) : '0.0';
             return {
                 'S.No': idx + 1,
-                'Workshop Name': w.name,
+                'Workshop Name': w.name || '',
                 'Speaker': w.speaker || '',
                 'Location / Room': w.location || w.venue || '',
                 'Timing Window': `${w.start_time || ''} - ${w.end_time || ''}`,
                 'Maximum Capacity': cap,
-                'Enrolled Occupancy': occ,
+                'Total Enrolled': assignedTotal,
+                'Checked-In Occupancy': occ,
                 'Remaining Seats': Math.max(0, cap - occ),
                 'Occupancy Rate': `${rate}%`,
                 'Status': occ >= cap ? 'FULL' : 'OPEN'
             };
         });
 
+        const getWorkshopAttendeeRows = (specificWorkshopId = null) => {
+            let filtered = attendees;
+            if (specificWorkshopId) {
+                filtered = attendees.filter(a => a.assigned_workshop_id === specificWorkshopId);
+            } else {
+                filtered = attendees.filter(a => !!a.assigned_workshop_id);
+            }
+            return filtered.map((a, idx) => {
+                const wk = workshops.find(w => w.id === a.assigned_workshop_id);
+                return {
+                    'S.No': idx + 1,
+                    'Attendee Name': a.name || '',
+                    'Email Address': a.email || '',
+                    'Phone Number': a.phone || '',
+                    'Ticket Type': a.ticket_type || 'Attendee',
+                    'Booking ID': a.booking_id || '',
+                    'QR Identifier': a.qr_identifier || '',
+                    'Badge Counter': a.counter || 'Unassigned',
+                    'Counter Box #': a.counter_number || '',
+                    'Workshop Name': wk ? wk.name : (a.assigned_workshop_id || 'None'),
+                    'Speaker': wk ? (wk.speaker || '') : '',
+                    'Location / Hall': wk ? (wk.location || wk.venue || '') : '',
+                    'Check-in Status': a.check_in_status || 'NOT_CHECKED_IN',
+                    'Check-in Time': a.check_in_time ? new Date(a.check_in_time).toLocaleString() : 'Not Checked In',
+                    'Checked In By': a.checked_in_by_name || 'N/A'
+                };
+            });
+        };
+
         const getFoodRows = () => foodResources.map((r, idx) => {
-            const claims = resourceClaims.filter(c => c.resource_id === r.id).length;
+            const claims = claimsList.filter(c => c.resource_id === r.id).length;
             const cap = r.capacity || 450;
+            const distributed = claims > 0 ? claims : (r.claims_count || 0);
             return {
                 'S.No': idx + 1,
-                'Meal Item': r.name,
+                'Meal Item': r.name || '',
                 'Description': r.description || '',
                 'Start Window': r.start_time || 'Open',
                 'End Window': r.end_time || 'Open',
                 'Claim Limit Per Attendee': r.claim_limit || 1,
-                'Total Meals Distributed': claims || r.claims_count || 0,
+                'Total Meals Distributed': distributed,
                 'Total Stock / Capacity': cap,
-                'Remaining Stock': Math.max(0, cap - (claims || r.claims_count || 0)),
-                'Distribution Rate': cap > 0 ? `${(((claims || r.claims_count || 0) / cap) * 100).toFixed(1)}%` : 'N/A'
+                'Remaining Stock': Math.max(0, cap - distributed),
+                'Distribution Rate': cap > 0 ? `${(((distributed) / cap) * 100).toFixed(1)}%` : 'N/A'
             };
         });
 
         const getSwagRows = () => swagResources.map((r, idx) => {
-            const claims = resourceClaims.filter(c => c.resource_id === r.id).length;
+            const claims = claimsList.filter(c => c.resource_id === r.id).length;
             const cap = r.capacity || 400;
+            const distributed = claims > 0 ? claims : (r.claims_count || 0);
             return {
                 'S.No': idx + 1,
-                'Swag Item Name': r.name,
+                'Swag Item Name': r.name || '',
                 'Description': r.description || '',
                 'Claim Limit': r.claim_limit || 1,
-                'Total Distributed': claims || r.claims_count || 0,
+                'Total Distributed': distributed,
                 'Total Allocated Stock': cap,
-                'Remaining Stock': Math.max(0, cap - (claims || r.claims_count || 0)),
-                'Distribution Rate': cap > 0 ? `${(((claims || r.claims_count || 0) / cap) * 100).toFixed(1)}%` : 'N/A'
+                'Remaining Stock': Math.max(0, cap - distributed),
+                'Distribution Rate': cap > 0 ? `${(((distributed) / cap) * 100).toFixed(1)}%` : 'N/A'
             };
         });
 
         const getCounterRows = () => counterStats.map((c, idx) => ({
             'S.No': idx + 1,
-            'Counter Desk': c.counter,
+            'Counter Desk': c.counter || 'Unassigned',
             'Box Number': c.counter_number || 'N/A',
             'Category': c.category || 'General',
-            'Total Badges Assigned': c.total,
-            'Badges Checked-In': c.checked_in,
-            'Badges Pending': c.pending,
+            'Total Badges Assigned': c.total || 0,
+            'Badges Checked-In': c.checked_in || 0,
+            'Badges Pending': c.pending || 0,
             'Collection Rate': c.total > 0 ? `${Math.round((c.checked_in / c.total) * 100)}%` : '0%'
         }));
 
@@ -210,60 +291,264 @@ export async function GET(req) {
             }));
         };
 
-        const getClaimsRows = () => resourceClaims.map((c, idx) => {
+        const getClaimsRows = () => claimsList.map((c, idx) => {
             const res = allResources.find(r => r.id === c.resource_id);
             const att = attendees.find(a => a.id === c.attendee_id);
-            const vol = (db.users || []).find(u => u.id === c.volunteer_id);
+            const vol = usersList.find(u => u.id === c.volunteer_id);
             return {
                 'S.No': idx + 1,
                 'Claim ID': c.id,
                 'Timestamp': c.timestamp ? new Date(c.timestamp).toLocaleString() : '',
-                'Resource Item': res ? res.name : c.resource_id,
+                'Resource Item': res ? res.name : (c.resource_id || 'Resource'),
                 'Resource Type': res ? res.type : 'RESOURCE',
                 'Attendee Name': att ? att.name : 'Unknown',
                 'Attendee Email': att ? att.email : '',
-                'Attendee QR Code': att ? att.qr_identifier : '',
+                'Attendee QR Code': att ? (att.qr_identifier || att.booking_id || '') : '',
                 'Volunteer Scanner': vol ? vol.name : (c.volunteer_id || 'Volunteer')
             };
         });
 
         // ═══════════════════════════════════════════════════════════════════
-        // MULTI-TAB EXCEL WORKBOOK GENERATOR (.xlsx)
+        // EXCEL SHEET UTILITIES
+        // ═══════════════════════════════════════════════════════════════════
+        const sanitizeSheetName = (name, fallback) => {
+            let clean = (name || fallback || 'Sheet').replace(/[:\\/?*\[\]]/g, '_').trim();
+            if (clean.length > 28) clean = clean.substring(0, 28);
+            return clean || fallback || 'Sheet';
+        };
+
+        const autoFitColumns = (data) => {
+            if (!data || data.length === 0) return [];
+            const keys = Object.keys(data[0]);
+            return keys.map(key => {
+                let maxLen = key.length;
+                for (let i = 0; i < Math.min(data.length, 100); i++) {
+                    const val = data[i][key];
+                    if (val != null) {
+                        const len = String(val).length;
+                        if (len > maxLen) maxLen = len;
+                    }
+                }
+                return { wch: Math.min(Math.max(maxLen + 3, 10), 45) };
+            });
+        };
+
+        const addSheetToWorkbook = (wb, sheetName, data) => {
+            const cleanData = data && data.length > 0 ? data : [{ 'Notice': `No records available for ${sheetName}` }];
+            const ws = XLSX.utils.json_to_sheet(cleanData);
+            ws['!cols'] = autoFitColumns(cleanData);
+            XLSX.utils.book_append_sheet(wb, ws, sanitizeSheetName(sheetName, 'Sheet'));
+        };
+
+        const targetTrackId = searchParams.get('trackId') || searchParams.get('track_id');
+        const targetWorkshopId = searchParams.get('workshopId') || searchParams.get('workshop_id');
+
+        // ═══════════════════════════════════════════════════════════════════
+        // 1. SPECIFIC / MULTI-TRACK ATTENDEE EXCEL OR CSV EXPORT
+        // ═══════════════════════════════════════════════════════════════════
+        if (reportType === 'track_attendees' || reportType === 'tracks_attendees' || reportType === 'per_track_workbook') {
+            if (targetTrackId) {
+                const targetTrack = tracks.find(t => t.id === targetTrackId);
+                const trackName = targetTrack ? targetTrack.name : 'Track';
+                const trackSafeName = trackName.replace(/[^a-zA-Z0-9_-]/g, '_');
+                const trackData = getTrackAttendeeRows(targetTrackId);
+
+                if (format === 'xlsx') {
+                    const wb = XLSX.utils.book_new();
+                    addSheetToWorkbook(wb, trackName, trackData);
+                    const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+                    const filename = `${eventSafeName}_${trackSafeName}_Attendees_${timestampStr}.xlsx`;
+                    return new Response(buffer, {
+                        status: 200,
+                        headers: {
+                            'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                            'Content-Disposition': `attachment; filename="${filename}"`,
+                            'Cache-Control': 'no-store, max-age=0'
+                        }
+                    });
+                } else {
+                    const csvString = Papa.unparse(trackData.length > 0 ? trackData : [{ 'Notice': `No attendees assigned to track ${trackName}` }], { quotes: true, header: true });
+                    const filename = `${eventSafeName}_${trackSafeName}_Attendees_${timestampStr}.csv`;
+                    return new Response(csvString, {
+                        status: 200,
+                        headers: {
+                            'Content-Type': 'text/csv; charset=utf-8',
+                            'Content-Disposition': `attachment; filename="${filename}"`,
+                            'Cache-Control': 'no-store, max-age=0'
+                        }
+                    });
+                }
+            } else {
+                // All Tracks Multi-Tab Excel Workbook or Combined CSV
+                if (format === 'xlsx' || reportType === 'per_track_workbook') {
+                    const wb = XLSX.utils.book_new();
+                    addSheetToWorkbook(wb, 'Tracks Overview', getTrackSummaryRows());
+                    addSheetToWorkbook(wb, 'All Track Attendees', getTrackAttendeeRows());
+
+                    // Add a dedicated tab for each track
+                    tracks.forEach(t => {
+                        const tAttendees = getTrackAttendeeRows(t.id);
+                        addSheetToWorkbook(wb, t.name, tAttendees);
+                    });
+
+                    const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+                    const filename = `${eventSafeName}_Track_Wise_Attendees_${timestampStr}.xlsx`;
+                    return new Response(buffer, {
+                        status: 200,
+                        headers: {
+                            'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                            'Content-Disposition': `attachment; filename="${filename}"`,
+                            'Cache-Control': 'no-store, max-age=0'
+                        }
+                    });
+                } else {
+                    const trackData = getTrackAttendeeRows();
+                    const csvString = Papa.unparse(trackData.length > 0 ? trackData : [{ 'Notice': 'No attendees assigned to tracks' }], { quotes: true, header: true });
+                    const filename = `${eventSafeName}_All_Track_Attendees_${timestampStr}.csv`;
+                    return new Response(csvString, {
+                        status: 200,
+                        headers: {
+                            'Content-Type': 'text/csv; charset=utf-8',
+                            'Content-Disposition': `attachment; filename="${filename}"`,
+                            'Cache-Control': 'no-store, max-age=0'
+                        }
+                    });
+                }
+            }
+        }
+
+        // ═══════════════════════════════════════════════════════════════════
+        // 2. SPECIFIC / MULTI-WORKSHOP ATTENDEE EXCEL OR CSV EXPORT
+        // ═══════════════════════════════════════════════════════════════════
+        if (reportType === 'workshop_attendees' || reportType === 'workshops_attendees' || reportType === 'per_workshop_workbook') {
+            if (targetWorkshopId) {
+                const targetWk = workshops.find(w => w.id === targetWorkshopId);
+                const wkName = targetWk ? targetWk.name : 'Workshop';
+                const wkSafeName = wkName.replace(/[^a-zA-Z0-9_-]/g, '_');
+                const wkData = getWorkshopAttendeeRows(targetWorkshopId);
+
+                if (format === 'xlsx') {
+                    const wb = XLSX.utils.book_new();
+                    addSheetToWorkbook(wb, wkName, wkData);
+                    const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+                    const filename = `${eventSafeName}_${wkSafeName}_Attendees_${timestampStr}.xlsx`;
+                    return new Response(buffer, {
+                        status: 200,
+                        headers: {
+                            'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                            'Content-Disposition': `attachment; filename="${filename}"`,
+                            'Cache-Control': 'no-store, max-age=0'
+                        }
+                    });
+                } else {
+                    const csvString = Papa.unparse(wkData.length > 0 ? wkData : [{ 'Notice': `No attendees enrolled in workshop ${wkName}` }], { quotes: true, header: true });
+                    const filename = `${eventSafeName}_${wkSafeName}_Attendees_${timestampStr}.csv`;
+                    return new Response(csvString, {
+                        status: 200,
+                        headers: {
+                            'Content-Type': 'text/csv; charset=utf-8',
+                            'Content-Disposition': `attachment; filename="${filename}"`,
+                            'Cache-Control': 'no-store, max-age=0'
+                        }
+                    });
+                }
+            } else {
+                // All Workshops Multi-Tab Excel Workbook or Combined CSV
+                if (format === 'xlsx' || reportType === 'per_workshop_workbook') {
+                    const wb = XLSX.utils.book_new();
+                    addSheetToWorkbook(wb, 'Workshops Overview', getWorkshopSummaryRows());
+                    addSheetToWorkbook(wb, 'All Workshop Attendees', getWorkshopAttendeeRows());
+
+                    // Add a dedicated tab for each workshop
+                    workshops.forEach(w => {
+                        const wAttendees = getWorkshopAttendeeRows(w.id);
+                        addSheetToWorkbook(wb, w.name, wAttendees);
+                    });
+
+                    const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+                    const filename = `${eventSafeName}_Workshop_Wise_Attendees_${timestampStr}.xlsx`;
+                    return new Response(buffer, {
+                        status: 200,
+                        headers: {
+                            'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                            'Content-Disposition': `attachment; filename="${filename}"`,
+                            'Cache-Control': 'no-store, max-age=0'
+                        }
+                    });
+                } else {
+                    const wkData = getWorkshopAttendeeRows();
+                    const csvString = Papa.unparse(wkData.length > 0 ? wkData : [{ 'Notice': 'No attendees enrolled in workshops' }], { quotes: true, header: true });
+                    const filename = `${eventSafeName}_All_Workshop_Attendees_${timestampStr}.csv`;
+                    return new Response(csvString, {
+                        status: 200,
+                        headers: {
+                            'Content-Type': 'text/csv; charset=utf-8',
+                            'Content-Disposition': `attachment; filename="${filename}"`,
+                            'Cache-Control': 'no-store, max-age=0'
+                        }
+                    });
+                }
+            }
+        }
+
+        // ═══════════════════════════════════════════════════════════════════
+        // 3. MULTI-TAB MASTER EXCEL WORKBOOK GENERATOR (.xlsx)
         // ═══════════════════════════════════════════════════════════════════
         if (format === 'xlsx' || reportType === 'master' || reportType === 'workbook') {
             const wb = XLSX.utils.book_new();
 
             const checkedInCount = attendees.filter(a => a.check_in_status === 'CHECKED_IN').length;
+            const foodClaimsTotal = foodResources.reduce((s, r) => {
+                const liveCount = claimsList.filter(c => c.resource_id === r.id).length;
+                return s + (liveCount > 0 ? liveCount : (r.claims_count || 0));
+            }, 0);
+            const swagClaimsTotal = swagResources.reduce((s, r) => {
+                const liveCount = claimsList.filter(c => c.resource_id === r.id).length;
+                return s + (liveCount > 0 ? liveCount : (r.claims_count || 0));
+            }, 0);
+
             const summaryData = [
                 { 'Metric': 'Event Name', 'Value': event.name || 'Community Event' },
                 { 'Metric': 'Generated At', 'Value': new Date().toLocaleString() },
                 { 'Metric': 'Total Registered Attendees', 'Value': attendees.length },
                 { 'Metric': 'Total Checked-In Attendees', 'Value': checkedInCount },
-                { 'Metric': 'Pending Check-Ins', 'Value': attendees.length - checkedInCount },
+                { 'Metric': 'Pending Check-Ins', 'Value': Math.max(0, attendees.length - checkedInCount) },
                 { 'Metric': 'Attendance Turnout Rate', 'Value': attendees.length > 0 ? `${Math.round((checkedInCount / attendees.length) * 100)}%` : '0%' },
                 { 'Metric': 'Total Tracks', 'Value': tracks.length },
                 { 'Metric': 'Total Workshops', 'Value': workshops.length },
-                { 'Metric': 'Total Food/Lunch Claims', 'Value': foodResources.reduce((s, r) => s + (r.claims_count || 0), 0) },
-                { 'Metric': 'Total Swag Kit Claims', 'Value': swagResources.reduce((s, r) => s + (r.claims_count || 0), 0) },
-                { 'Metric': 'Active Volunteers', 'Value': eventVolunteers.length }
+                { 'Metric': 'Total Food/Lunch Claims', 'Value': foodClaimsTotal },
+                { 'Metric': 'Total Swag Kit Claims', 'Value': swagClaimsTotal },
+                { 'Metric': 'Active Volunteers', 'Value': volunteersList.length }
             ];
 
-            const addSheet = (sheetName, data) => {
-                const cleanData = data && data.length > 0 ? data : [{ 'Notice': `No records available for ${sheetName}` }];
-                const ws = XLSX.utils.json_to_sheet(cleanData);
-                XLSX.utils.book_append_sheet(wb, ws, sheetName);
-            };
+            addSheetToWorkbook(wb, 'Overview Summary', summaryData);
+            addSheetToWorkbook(wb, 'Checked-In Attendees', getCheckedInRows());
+            addSheetToWorkbook(wb, 'Tracks Attendance Stats', getTrackSummaryRows());
+            addSheetToWorkbook(wb, 'Track Attendees Roster', getTrackAttendeeRows());
+            addSheetToWorkbook(wb, 'Workshops Attendance Stats', getWorkshopSummaryRows());
+            addSheetToWorkbook(wb, 'Workshop Attendees Roster', getWorkshopAttendeeRows());
+            addSheetToWorkbook(wb, 'Lunch Distribution', getFoodRows());
+            addSheetToWorkbook(wb, 'Swag Distribution', getSwagRows());
+            addSheetToWorkbook(wb, 'Badge Counters', getCounterRows());
+            addSheetToWorkbook(wb, 'Volunteer Attribution', getVolunteerRows());
+            addSheetToWorkbook(wb, 'Master Attendees Roster', getMasterAttendeeRows());
+            addSheetToWorkbook(wb, 'Claims Ledger', getClaimsRows());
 
-            addSheet('Overview Summary', summaryData);
-            addSheet('Checked-In Attendees', getCheckedInRows());
-            addSheet('Tracks Attendance', getTrackRows());
-            addSheet('Workshops Attendance', getWorkshopRows());
-            addSheet('Lunch Distribution', getFoodRows());
-            addSheet('Swag Distribution', getSwagRows());
-            addSheet('Badge Counters', getCounterRows());
-            addSheet('Volunteer Attribution', getVolunteerRows());
-            addSheet('Master Attendees Roster', getMasterAttendeeRows());
-            addSheet('Claims Ledger', getClaimsRows());
+            // Add dedicated per-track attendee tabs
+            tracks.forEach(t => {
+                const tAttendees = getTrackAttendeeRows(t.id);
+                if (tAttendees.length > 0) {
+                    addSheetToWorkbook(wb, `Track - ${t.name}`, tAttendees);
+                }
+            });
+
+            // Add dedicated per-workshop attendee tabs
+            workshops.forEach(w => {
+                const wAttendees = getWorkshopAttendeeRows(w.id);
+                if (wAttendees.length > 0) {
+                    addSheetToWorkbook(wb, `Lab - ${w.name}`, wAttendees);
+                }
+            });
 
             const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
             const xlsxFilename = `${eventSafeName}_Master_Report_${timestampStr}.xlsx`;
@@ -272,21 +557,22 @@ export async function GET(req) {
                 status: 200,
                 headers: {
                     'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-                    'Content-Disposition': `attachment; filename="${xlsxFilename}"`
+                    'Content-Disposition': `attachment; filename="${xlsxFilename}"`,
+                    'Cache-Control': 'no-store, max-age=0'
                 }
             });
         }
 
         // ═══════════════════════════════════════════════════════════════════
-        // SINGLE CSV EXPORT
+        // 4. SINGLE CSV EXPORT
         // ═══════════════════════════════════════════════════════════════════
         let csvData = [];
         let filename = `${eventSafeName}_${reportType}_${timestampStr}.csv`;
 
         if (reportType === 'attendees') csvData = getMasterAttendeeRows();
         else if (reportType === 'checkedin') csvData = getCheckedInRows();
-        else if (reportType === 'tracks') csvData = getTrackRows();
-        else if (reportType === 'workshops') csvData = getWorkshopRows();
+        else if (reportType === 'tracks') csvData = getTrackSummaryRows();
+        else if (reportType === 'workshops') csvData = getWorkshopSummaryRows();
         else if (reportType === 'food') csvData = getFoodRows();
         else if (reportType === 'swag') csvData = getSwagRows();
         else if (reportType === 'counters') csvData = getCounterRows();
@@ -298,7 +584,7 @@ export async function GET(req) {
                 const att = attendees.find(a => a.id === l.attendee_id);
                 const trk = l.track_id ? tracks.find(t => t.id === l.track_id) : null;
                 const wk = l.workshop_id ? workshops.find(w => w.id === l.workshop_id) : null;
-                const vol = (db.users || []).find(u => u.id === l.volunteer_id);
+                const vol = usersList.find(u => u.id === l.volunteer_id);
                 return {
                     'S.No': idx + 1,
                     'Log ID': l.id,
@@ -333,7 +619,8 @@ export async function GET(req) {
             status: 200,
             headers: {
                 'Content-Type': 'text/csv; charset=utf-8',
-                'Content-Disposition': `attachment; filename="${filename}"`
+                'Content-Disposition': `attachment; filename="${filename}"`,
+                'Cache-Control': 'no-store, max-age=0'
             }
         });
     } catch (e) {

@@ -266,6 +266,104 @@ async function fetchAllFromSupabase(supabaseClient, tableName, selectStr = '*', 
     return allRecords;
 }
 
+/**
+ * Live Supabase Attendee Fetcher
+ * Always queries Supabase directly to ensure 100% accuracy for counts and statuses.
+ * Merges in-flight local updates using Last-Write-Wins and removes tombstones.
+ */
+export async function fetchLiveAttendeesFromSupabase(eventId) {
+    const db = loadDb();
+    if (!supabase) {
+        return (db.attendees || []).filter(a => a.event_id === eventId);
+    }
+    try {
+        const PAGE_SIZE = 1000;
+        let allAttendees = [];
+        let from = 0;
+        let hasMore = true;
+
+        while (hasMore) {
+            let to = from + PAGE_SIZE - 1;
+            let query = supabase
+                .from('onepass_attendees')
+                .select('id, event_id, name, email, phone, ticket_type, booking_id, qr_identifier, qr_token, check_in_status, check_in_time, assigned_track_id, assigned_workshop_id, checked_in_by_id, checked_in_by_name, checked_in_by_role, counter, counter_number, counter_category, created_at, updated_at')
+                .eq('event_id', eventId)
+                .range(from, to);
+
+            const { data, error } = await query;
+            if (error || !Array.isArray(data)) {
+                console.warn(`[OnePass DB] Warning fetching live attendees at [${from}-${to}]:`, error?.message);
+                break;
+            }
+            allAttendees.push(...data);
+            if (data.length < PAGE_SIZE) {
+                hasMore = false;
+            } else {
+                from += PAGE_SIZE;
+            }
+        }
+
+        // If cloud query returned empty or failed, fallback to in-memory/disk
+        if (allAttendees.length === 0) {
+            const localList = (db.attendees || []).filter(a => a.event_id === eventId);
+            if (localList.length > 0) return localList;
+        }
+
+        // 1. Exclude tombstones
+        let finalAttendees = allAttendees.filter(a => {
+            if (!a) return false;
+            const idStr = (a.id || '').toString().trim();
+            const bIdStr = (a.booking_id || '').toString().trim();
+            const qrStr = (a.qr_identifier || '').toString().trim();
+            if (globalThis.__onepass_deleted_ids__.has(idStr) ||
+                globalThis.__onepass_deleted_ids__.has(idStr.toLowerCase()) ||
+                globalThis.__onepass_deleted_ids__.has(bIdStr) ||
+                globalThis.__onepass_deleted_ids__.has(bIdStr.toLowerCase()) ||
+                globalThis.__onepass_deleted_ids__.has(qrStr) ||
+                globalThis.__onepass_deleted_ids__.has(qrStr.toLowerCase())) {
+                return false;
+            }
+            return true;
+        });
+
+        // 2. Merge local in-flight updates using Last-Write-Wins (prevents read-after-write replication lag)
+        finalAttendees = finalAttendees.map(a => {
+            const localOverride = globalThis.__onepass_locally_updated_attendees__.get(a.id) ||
+                                   globalThis.__onepass_locally_updated_attendees__.get(a.booking_id) ||
+                                   globalThis.__onepass_locally_updated_attendees__.get(a.qr_identifier);
+            if (!localOverride) return a;
+
+            const cloudTime = a.updated_at ? new Date(a.updated_at).getTime() : 0;
+            const overrideTime = localOverride.updated_at ? new Date(localOverride.updated_at).getTime() : 0;
+
+            if (overrideTime >= cloudTime) {
+                return { ...a, ...localOverride };
+            }
+            return a;
+        });
+
+        // 3. Include any newly created attendees that may not yet be indexed in cloud
+        const cloudIdSet = new Set(finalAttendees.map(a => a.id));
+        for (const [id, localAtt] of globalThis.__onepass_locally_updated_attendees__.entries()) {
+            if (localAtt && localAtt.event_id === eventId && !cloudIdSet.has(localAtt.id)) {
+                finalAttendees.push(localAtt);
+                cloudIdSet.add(localAtt.id);
+            }
+        }
+
+        // Keep in-memory cache in sync with latest live attendees
+        if (db && Array.isArray(db.attendees)) {
+            const otherAttendees = db.attendees.filter(a => a.event_id !== eventId);
+            db.attendees = [...otherAttendees, ...finalAttendees];
+        }
+
+        return finalAttendees;
+    } catch (e) {
+        console.warn('[OnePass DB] fetchLiveAttendeesFromSupabase exception:', e.message);
+        return (db.attendees || []).filter(a => a.event_id === eventId);
+    }
+}
+
 // ═══════════════════════════════════════════════════════════════════
 // SUPABASE HYDRATION: On cold start, pull ALL data from Supabase
 // so the local cache reflects the latest cloud state.
@@ -355,64 +453,10 @@ async function hydrateFromSupabase(force = false) {
             const finalEvents = cloudEvents !== null && cloudEvents.length > 0 ? cloudEvents : (localBaseline.events || []);
             const finalVolunteers = cloudEventVolunteers !== null ? cloudEventVolunteers : (localBaseline.event_volunteers || []);
             
-            // For attendees: Build local map from active in-memory cache and local baseline
-            const localAttendeeMap = new Map();
-            const activeCache = globalThis.__onepass_db_cache__ || {};
-            const candidates = [
-                ...(Array.isArray(localBaseline.attendees) ? localBaseline.attendees : []),
-                ...(Array.isArray(activeCache.attendees) ? activeCache.attendees : [])
-            ];
-            for (const la of candidates) {
-                if (!la) continue;
-                if (la.id) localAttendeeMap.set(la.id, la);
-                if (la.booking_id) localAttendeeMap.set(la.booking_id, la);
-                if (la.qr_identifier) localAttendeeMap.set(la.qr_identifier, la);
-            }
-
-            const cloudAttendeesList = Array.isArray(cloudAttendees) ? cloudAttendees : [];
-            const cloudIdSet = new Set();
-            for (const ca of cloudAttendeesList) {
-                if (ca.id) {
-                    cloudIdSet.add(ca.id);
-                    cloudIdSet.add(String(ca.id).toLowerCase());
-                }
-                if (ca.booking_id) {
-                    cloudIdSet.add(ca.booking_id);
-                    cloudIdSet.add(String(ca.booking_id).toLowerCase());
-                }
-                if (ca.qr_identifier) {
-                    cloudIdSet.add(ca.qr_identifier);
-                    cloudIdSet.add(String(ca.qr_identifier).toLowerCase());
-                }
-            }
-
-            // Find non-deleted local attendees that are not in cloud yet (e.g. freshly imported or created before cloud sync)
-            const localNewAttendees = [];
-            const seenNewIds = new Set();
-            for (const la of candidates) {
-                if (!la || !la.id) continue;
-                const idStr = (la.id || '').toString().trim();
-                const bIdStr = (la.booking_id || '').toString().trim();
-                const qrStr = (la.qr_identifier || '').toString().trim();
-
-                // Skip if deleted
-                if (globalThis.__onepass_deleted_ids__.has(idStr) ||
-                    globalThis.__onepass_deleted_ids__.has(idStr.toLowerCase()) ||
-                    (bIdStr && (globalThis.__onepass_deleted_ids__.has(bIdStr) || globalThis.__onepass_deleted_ids__.has(bIdStr.toLowerCase()))) ||
-                    (qrStr && (globalThis.__onepass_deleted_ids__.has(qrStr) || globalThis.__onepass_deleted_ids__.has(qrStr.toLowerCase())))) {
-                    continue;
-                }
-
-                // If not in cloud and not seen in this pass
-                if (!cloudIdSet.has(la.id) && !seenNewIds.has(la.id)) {
-                    seenNewIds.add(la.id);
-                    localNewAttendees.push(la);
-                }
-            }
-
-            // Merge cloud list with local attendees that are not yet in cloud
+            // Attendees: Supabase is the single source of truth when connected.
+            // Do NOT resurrect deleted records from stale local disk baseline.
             let rawAttendees = cloudAttendees !== null
-                ? [...cloudAttendeesList, ...localNewAttendees]
+                ? cloudAttendees
                 : (localBaseline.attendees || []);
 
             let finalAttendees = rawAttendees.filter(a => {
@@ -431,14 +475,12 @@ async function hydrateFromSupabase(force = false) {
                 return true;
             });
 
-            // Asynchronously ensure any unsynced local attendees for valid events are pushed to Supabase immediately
-            const validEventIds = new Set(finalEvents.map(e => e.id));
-            const syncableNewAttendees = localNewAttendees.filter(a => validEventIds.has(a.event_id));
-            if (syncableNewAttendees.length > 0) {
-                upsertToSupabaseDirect('onepass_attendees', syncableNewAttendees).catch(e => {
-                    console.warn('[OnePass DB] Background sync of local attendees to Supabase failed:', e.message);
-                });
-            }
+            const localAttendeeMap = new Map();
+            (localBaseline.attendees || []).forEach(a => {
+                if (a.id) localAttendeeMap.set(a.id, a);
+                if (a.booking_id) localAttendeeMap.set(a.booking_id, a);
+                if (a.qr_identifier) localAttendeeMap.set(a.qr_identifier, a);
+            });
 
             // Merge local status overrides using Last-Write-Wins timestamp comparison for existing attendees
             finalAttendees = finalAttendees.map(a => {
@@ -688,7 +730,24 @@ export const OnePassDB = {
     },
 
     // USERS
-    getUsers() {
+    async getUsers() {
+        if (supabase) {
+            try {
+                const { data, error } = await supabase
+                    .from('onepass_users')
+                    .select('*')
+                    .order('created_at', { ascending: true });
+
+                if (!error && Array.isArray(data)) {
+                    const db = loadDb();
+                    db.users = data;
+                    saveDb(db);
+                    return data;
+                }
+            } catch (err) {
+                console.warn('[OnePassDB] Direct Supabase getUsers error, falling back to cache:', err.message);
+            }
+        }
         return loadDb().users || [];
     },
 
@@ -748,16 +807,71 @@ export const OnePassDB = {
     },
 
     // EVENT VOLUNTEERS
-    getEventVolunteers(eventId) {
+    async getEventVolunteers(eventId) {
+        if (supabase) {
+            try {
+                let query = supabase.from('onepass_event_volunteers').select('*');
+                if (eventId) {
+                    query = query.eq('event_id', eventId);
+                }
+                const { data, error } = await query;
+                if (!error && Array.isArray(data)) {
+                    const db = loadDb();
+                    if (!Array.isArray(db.event_volunteers)) db.event_volunteers = [];
+                    if (eventId) {
+                        db.event_volunteers = [
+                            ...db.event_volunteers.filter(ev => ev.event_id !== eventId),
+                            ...data
+                        ];
+                    } else {
+                        db.event_volunteers = data;
+                    }
+                    saveDb(db);
+                    return data;
+                }
+            } catch (err) {
+                console.warn('[OnePassDB] Direct Supabase getEventVolunteers error, falling back to cache:', err.message);
+            }
+        }
         const db = loadDb();
         if (!Array.isArray(db.event_volunteers)) db.event_volunteers = [];
-        return db.event_volunteers.filter(ev => ev.event_id === eventId);
+        return eventId ? db.event_volunteers.filter(ev => ev.event_id === eventId) : db.event_volunteers;
     },
 
     getUserEventAssignments(userId) {
         const db = loadDb();
         if (!Array.isArray(db.event_volunteers)) db.event_volunteers = [];
-        return db.event_volunteers.filter(ev => ev.user_id === userId);
+        const explicit = db.event_volunteers.filter(ev => ev.user_id === userId);
+        if (explicit.length > 0) return explicit;
+
+        // Auto-grant access to active events for volunteer accounts
+        const user = this.getUserById(userId);
+        if (user && user.role === 'VOLUNTEER') {
+            const events = db.events || [];
+            const defaultPerms = ['CHECK_IN', 'VIEW_DASHBOARD', 'TRACK_ACCESS', 'WORKSHOP_ACCESS', 'SWAG', 'FOOD'];
+            const autoAssignments = events.map(e => ({
+                id: `ev_auto_${userId}_${e.id}`,
+                event_id: e.id,
+                user_id: userId,
+                permissions: defaultPerms,
+                assigned_at: user.created_at || new Date().toISOString()
+            }));
+
+            if (autoAssignments.length > 0) {
+                autoAssignments.forEach(rec => {
+                    const exists = db.event_volunteers.some(ev => ev.event_id === rec.event_id && ev.user_id === rec.user_id);
+                    if (!exists) {
+                        db.event_volunteers.push(rec);
+                        upsertToSupabaseDirect('onepass_event_volunteers', rec).catch(() => {});
+                    }
+                });
+                saveDb(db);
+            }
+
+            return autoAssignments;
+        }
+
+        return [];
     },
 
     assignVolunteerToEvent(eventId, userId, permissions = ['CHECK_IN']) {
@@ -884,104 +998,59 @@ export const OnePassDB = {
         return true;
     },
 
-    // LIVE DASHBOARD METRICS
-    getLiveMetrics(eventId) {
-        const db = loadDb();
-        const event = db.events.find(e => e.id === eventId);
-        if (!event) return null;
+    // TRACKS (Dynamic Live Occupancy)
+    async getTracks(eventId) {
+        let tracks = [];
+        if (supabase) {
+            try {
+                const { data } = await supabase.from('onepass_tracks').select('*').eq('event_id', eventId);
+                if (Array.isArray(data)) tracks = data;
+            } catch (e) {
+                console.warn('[OnePass DB] Supabase getTracks warning:', e.message);
+            }
+        }
+        if (tracks.length === 0) {
+            const db = loadDb();
+            tracks = (db.tracks || []).filter(t => t.event_id === eventId);
+        }
 
-        const attendees = db.attendees.filter(a => a.event_id === eventId);
-        const total_attendees = attendees.length;
-        const checked_in = attendees.filter(a => a.check_in_status === 'CHECKED_IN').length;
-        const not_checked_in = total_attendees - checked_in;
-        const check_in_rate = total_attendees > 0 ? `${Math.round((checked_in / total_attendees) * 100)}%` : '0%';
-
-        const tracks = (db.tracks || [])
-            .filter(t => t.event_id === eventId)
-            .map(t => {
-                const occupancy = attendees.filter(a => a.assigned_track_id === t.id && a.check_in_status === 'CHECKED_IN').length;
-                return {
-                    ...t,
-                    occupancy
-                };
-            });
-
-        const workshops = (db.workshops || [])
-            .filter(w => w.event_id === eventId)
-            .map(w => {
-                const occupancy = attendees.filter(a => a.assigned_workshop_id === w.id && a.check_in_status === 'CHECKED_IN').length;
-                return {
-                    ...w,
-                    occupancy
-                };
-            });
-
-        const food = (db.resources || [])
-            .filter(r => r.event_id === eventId && r.type === 'FOOD')
-            .map(r => {
-                const claims_count = (db.resource_claims || []).filter(c => c.resource_id === r.id).length;
-                return {
-                    ...r,
-                    claims_count
-                };
-            });
-
-        const swag = (db.resources || [])
-            .filter(r => r.event_id === eventId && r.type === 'SWAG')
-            .map(r => {
-                const claims_count = (db.resource_claims || []).filter(c => c.resource_id === r.id).length;
-                return {
-                    ...r,
-                    claims_count
-                };
-            });
-
-        const recent_activity = (db.audit_logs || [])
-            .filter(l => l.event_id === eventId || l.event_id === 'GLOBAL')
-            .slice(0, 10);
-
-        return {
-            event,
-            summary: {
-                total_attendees,
-                checked_in,
-                not_checked_in,
-                check_in_rate
-            },
-            tracks,
-            workshops,
-            food,
-            swag,
-            recent_activity
-        };
-    },
-
-    // TRACKS
-    getTracks(eventId) {
-        const db = loadDb();
-        const tracks = db.tracks.filter(t => t.event_id === eventId);
-        // compute dynamic occupancy for checked-in attendees
+        const attendees = await fetchLiveAttendeesFromSupabase(eventId);
         return tracks.map(t => {
-            const occupancy = db.attendees.filter(a => a.event_id === eventId && a.assigned_track_id === t.id && a.check_in_status === 'CHECKED_IN').length;
+            const occupancy = attendees.filter(a => a.assigned_track_id === t.id && a.check_in_status === 'CHECKED_IN').length;
+            const cap = parseInt(t.capacity, 10) || 100;
             return {
                 ...t,
+                capacity: cap,
                 occupancy,
-                remaining: Math.max(0, t.capacity - occupancy),
-                is_full: occupancy >= t.capacity
+                remaining: Math.max(0, cap - occupancy),
+                is_full: occupancy >= cap
             };
         });
     },
 
-    getTrackById(id) {
+    async getTrackById(id) {
+        let track = null;
+        if (supabase) {
+            try {
+                const { data } = await supabase.from('onepass_tracks').select('*').eq('id', id).maybeSingle();
+                if (data) track = data;
+            } catch (e) {
+                console.warn('[OnePass DB] Supabase getTrackById warning:', e.message);
+            }
+        }
         const db = loadDb();
-        const track = db.tracks.find(t => t.id === id);
+        if (!track) track = (db.tracks || []).find(t => t.id === id);
         if (!track) return null;
-        const occupancy = db.attendees.filter(a => a.event_id === track.event_id && a.assigned_track_id === track.id && a.check_in_status === 'CHECKED_IN').length;
+
+        const attendees = await fetchLiveAttendeesFromSupabase(track.event_id);
+        const occupancy = attendees.filter(a => a.assigned_track_id === track.id && a.check_in_status === 'CHECKED_IN').length;
+        const cap = parseInt(track.capacity, 10) || 100;
         return {
             ...track,
+            capacity: cap,
             occupancy,
-            remaining: Math.max(0, track.capacity - occupancy),
-            is_full: occupancy >= track.capacity
+            remaining: Math.max(0, cap - occupancy),
+            is_full: occupancy >= cap
         };
     },
 
@@ -1028,31 +1097,59 @@ export const OnePassDB = {
         return true;
     },
 
-    // WORKSHOPS
-    getWorkshops(eventId) {
-        const db = loadDb();
-        const workshops = db.workshops.filter(w => w.event_id === eventId);
+    // WORKSHOPS (Dynamic Live Occupancy)
+    async getWorkshops(eventId) {
+        let workshops = [];
+        if (supabase) {
+            try {
+                const { data } = await supabase.from('onepass_workshops').select('*').eq('event_id', eventId);
+                if (Array.isArray(data)) workshops = data;
+            } catch (e) {
+                console.warn('[OnePass DB] Supabase getWorkshops warning:', e.message);
+            }
+        }
+        if (workshops.length === 0) {
+            const db = loadDb();
+            workshops = (db.workshops || []).filter(w => w.event_id === eventId);
+        }
+
+        const attendees = await fetchLiveAttendeesFromSupabase(eventId);
         return workshops.map(w => {
-            const occupancy = db.attendees.filter(a => a.event_id === eventId && a.assigned_workshop_id === w.id && a.check_in_status === 'CHECKED_IN').length;
+            const occupancy = attendees.filter(a => a.assigned_workshop_id === w.id && a.check_in_status === 'CHECKED_IN').length;
+            const cap = parseInt(w.capacity, 10) || 50;
             return {
                 ...w,
+                capacity: cap,
                 occupancy,
-                remaining: Math.max(0, w.capacity - occupancy),
-                is_full: occupancy >= w.capacity
+                remaining: Math.max(0, cap - occupancy),
+                is_full: occupancy >= cap
             };
         });
     },
 
-    getWorkshopById(id) {
+    async getWorkshopById(id) {
+        let workshop = null;
+        if (supabase) {
+            try {
+                const { data } = await supabase.from('onepass_workshops').select('*').eq('id', id).maybeSingle();
+                if (data) workshop = data;
+            } catch (e) {
+                console.warn('[OnePass DB] Supabase getWorkshopById warning:', e.message);
+            }
+        }
         const db = loadDb();
-        const w = db.workshops.find(ws => ws.id === id);
-        if (!w) return null;
-        const occupancy = db.attendees.filter(a => a.event_id === w.event_id && a.assigned_workshop_id === w.id && a.check_in_status === 'CHECKED_IN').length;
+        if (!workshop) workshop = (db.workshops || []).find(ws => ws.id === id);
+        if (!workshop) return null;
+
+        const attendees = await fetchLiveAttendeesFromSupabase(workshop.event_id);
+        const occupancy = attendees.filter(a => a.assigned_workshop_id === workshop.id && a.check_in_status === 'CHECKED_IN').length;
+        const cap = parseInt(workshop.capacity, 10) || 50;
         return {
-            ...w,
+            ...workshop,
+            capacity: cap,
             occupancy,
-            remaining: Math.max(0, w.capacity - occupancy),
-            is_full: occupancy >= w.capacity
+            remaining: Math.max(0, cap - occupancy),
+            is_full: occupancy >= cap
         };
     },
 
@@ -1100,32 +1197,97 @@ export const OnePassDB = {
         return true;
     },
 
-    // RESOURCES (Food / Swag / Other items)
-    getResources(eventId, type = null) {
-        const db = loadDb();
-        let list = db.resources.filter(r => r.event_id === eventId);
-        if (type) {
-            list = list.filter(r => r.type === type);
+    // RESOURCES (Food / Swag / Other items with dynamic live claim counts)
+    async getResources(eventId, type = null) {
+        let resources = [];
+        let claims = [];
+        if (supabase) {
+            try {
+                let query = supabase.from('onepass_resources').select('*').eq('event_id', eventId);
+                if (type) query = query.eq('type', type);
+                const [rRes, cRes] = await Promise.allSettled([
+                    query,
+                    supabase.from('onepass_resource_claims').select('*').eq('event_id', eventId)
+                ]);
+                if (rRes.status === 'fulfilled' && Array.isArray(rRes.value.data)) resources = rRes.value.data;
+                if (cRes.status === 'fulfilled' && Array.isArray(cRes.value.data)) claims = cRes.value.data;
+            } catch (e) {
+                console.warn('[OnePass DB] Supabase getResources warning:', e.message);
+            }
         }
-        return list.map(r => {
-            const claimsCount = db.resource_claims.filter(c => c.resource_id === r.id).length;
+        const db = loadDb();
+        if (resources.length === 0) {
+            resources = (db.resources || []).filter(r => r.event_id === eventId && (!type || r.type === type));
+        }
+        if (claims.length === 0) {
+            claims = (db.resource_claims || []).filter(c => c.event_id === eventId);
+        }
+
+        return resources.map(r => {
+            const claimsCount = claims.filter(c => c.resource_id === r.id).length;
+            const cap = r.capacity ? parseInt(r.capacity, 10) : null;
             return {
                 ...r,
+                capacity: cap,
                 claims_count: claimsCount,
-                remaining: r.capacity ? Math.max(0, r.capacity - claimsCount) : null
+                remaining: cap ? Math.max(0, cap - claimsCount) : null
             };
         });
     },
 
-    getResourceById(id) {
+    async getResourceClaims(eventId) {
+        let claims = [];
+        if (supabase) {
+            try {
+                let query = supabase.from('onepass_resource_claims').select('*');
+                if (eventId) {
+                    query = query.eq('event_id', eventId);
+                }
+                const { data, error } = await query;
+                if (!error && Array.isArray(data)) {
+                    claims = data;
+                }
+            } catch (e) {
+                console.warn('[OnePass DB] Supabase getResourceClaims warning:', e.message);
+            }
+        }
+        if (claims.length === 0) {
+            const db = loadDb();
+            const localClaims = db.resource_claims || [];
+            claims = eventId ? localClaims.filter(c => c.event_id === eventId) : localClaims;
+        }
+        return claims;
+    },
+
+    async getResourceById(id) {
+        let resource = null;
+        let claims = [];
+        if (supabase) {
+            try {
+                const [rRes, cRes] = await Promise.allSettled([
+                    supabase.from('onepass_resources').select('*').eq('id', id).maybeSingle(),
+                    supabase.from('onepass_resource_claims').select('*').eq('resource_id', id)
+                ]);
+                if (rRes.status === 'fulfilled' && rRes.value.data) resource = rRes.value.data;
+                if (cRes.status === 'fulfilled' && Array.isArray(cRes.value.data)) claims = cRes.value.data;
+            } catch (e) {
+                console.warn('[OnePass DB] Supabase getResourceById warning:', e.message);
+            }
+        }
         const db = loadDb();
-        const r = db.resources.find(item => item.id === id);
-        if (!r) return null;
-        const claimsCount = db.resource_claims.filter(c => c.resource_id === r.id).length;
+        if (!resource) resource = (db.resources || []).find(item => item.id === id);
+        if (!resource) return null;
+        if (claims.length === 0) {
+            claims = (db.resource_claims || []).filter(c => c.resource_id === id);
+        }
+
+        const claimsCount = claims.length;
+        const cap = resource.capacity ? parseInt(resource.capacity, 10) : null;
         return {
-            ...r,
+            ...resource,
+            capacity: cap,
             claims_count: claimsCount,
-            remaining: r.capacity ? Math.max(0, r.capacity - claimsCount) : null
+            remaining: cap ? Math.max(0, cap - claimsCount) : null
         };
     },
 
@@ -1174,10 +1336,10 @@ export const OnePassDB = {
         return true;
     },
 
-    // ATTENDEES
-    getAttendees(eventId, options = {}) {
-        const db = loadDb();
-        let list = db.attendees.filter(a => a.event_id === eventId);
+    // ATTENDEES (Live Cloud Read with in-flight local overlay)
+    async getAttendees(eventId, options = {}) {
+        const attendees = await fetchLiveAttendeesFromSupabase(eventId);
+        let list = attendees;
         if (options.search) {
             const rawQ = options.search.trim();
             const q = rawQ.toLowerCase();
@@ -1213,7 +1375,13 @@ export const OnePassDB = {
             });
         }
         if (options.check_in_status) {
-            list = list.filter(a => a.check_in_status === options.check_in_status);
+            if (options.check_in_status === 'CHECKED_IN') {
+                list = list.filter(a => a.check_in_status === 'CHECKED_IN');
+            } else if (options.check_in_status === 'NOT_CHECKED_IN') {
+                list = list.filter(a => a.check_in_status !== 'CHECKED_IN');
+            } else {
+                list = list.filter(a => a.check_in_status === options.check_in_status);
+            }
         }
         if (options.assigned_track_id) {
             list = list.filter(a => a.assigned_track_id === options.assigned_track_id);
@@ -1227,6 +1395,10 @@ export const OnePassDB = {
         if (options.counter) {
             const cStr = options.counter.trim().toLowerCase();
             list = list.filter(a => (a.counter && a.counter.toLowerCase() === cStr) || `${a.counter_number}` === cStr);
+        }
+        if (options.ticket_type || options.ticket) {
+            const tStr = (options.ticket_type || options.ticket).trim().toLowerCase();
+            list = list.filter(a => a.ticket_type && a.ticket_type.trim().toLowerCase() === tStr);
         }
         return list;
     },
@@ -1468,9 +1640,8 @@ export const OnePassDB = {
         };
     },
 
-    getCounterStats(eventId) {
-        const db = loadDb();
-        const attendees = db.attendees.filter(a => a.event_id === eventId);
+    async getCounterStats(eventId) {
+        const attendees = await fetchLiveAttendeesFromSupabase(eventId);
         const stats = {};
         for (const a of attendees) {
             const cName = a.counter || 'Unassigned';
@@ -1666,6 +1837,77 @@ export const OnePassDB = {
         // ═══════════════════════════════════════════════════════════════════
         saveDb(db);
         return initialCount - db.attendees.length;
+    },
+
+    async clearAllEventAttendees(eventId, actorName = 'Admin', actorRole = 'ADMIN') {
+        const db = loadDb();
+        const eventAttendees = (db.attendees || []).filter(a => a.event_id === eventId);
+        const count = eventAttendees.length;
+        if (count === 0) {
+            // Also ensure Supabase is wiped clean for this event just in case
+            try {
+                await deleteFromSupabaseDirect('onepass_resource_claims', { event_id: eventId });
+                await deleteFromSupabaseDirect('onepass_track_access_logs', { event_id: eventId });
+                await deleteFromSupabaseDirect('onepass_workshop_access_logs', { event_id: eventId });
+                await deleteFromSupabaseDirect('onepass_attendees', { event_id: eventId });
+            } catch (err) {
+                console.warn('[OnePass DB] Clear attendees Supabase warning:', err.message);
+            }
+            return 0;
+        }
+
+        const allIdsArray = [];
+        for (const att of eventAttendees) {
+            if (att.id) allIdsArray.push(att.id);
+            if (att.booking_id) allIdsArray.push(att.booking_id);
+            if (att.qr_identifier) allIdsArray.push(att.qr_identifier);
+        }
+
+        const auditEntry = {
+            id: `aud_${crypto.randomBytes(6).toString('hex')}`,
+            event_id: eventId,
+            actor_name: actorName,
+            actor_role: actorRole,
+            action: 'CLEAR_ALL_EVENT_ATTENDEES',
+            entity_type: 'ATTENDEE',
+            entity_id: `all_${count}`,
+            metadata: {
+                deleted_count: count,
+                deleted_ids: allIdsArray
+            },
+            timestamp: new Date().toISOString(),
+            result: 'SUCCESS'
+        };
+
+        // 1. Supabase Delete by event_id & all individual IDs
+        try {
+            await deleteFromSupabaseDirect('onepass_resource_claims', { event_id: eventId });
+            await deleteFromSupabaseDirect('onepass_track_access_logs', { event_id: eventId });
+            await deleteFromSupabaseDirect('onepass_workshop_access_logs', { event_id: eventId });
+            await deleteFromSupabaseDirect('onepass_attendees', { event_id: eventId });
+            if (allIdsArray.length > 0) {
+                await deleteFromSupabaseDirect('onepass_attendees', allIdsArray, 'id');
+                await deleteFromSupabaseDirect('onepass_attendees', allIdsArray, 'booking_id');
+                await deleteFromSupabaseDirect('onepass_attendees', allIdsArray, 'qr_identifier');
+            }
+            await upsertToSupabaseDirect('onepass_audit_logs', auditEntry);
+        } catch (cloudErr) {
+            console.warn('[OnePass DB] Supabase clearAllEventAttendees warning:', cloudErr.message);
+        }
+
+        // 2. In-memory and disk delete
+        registerDeletedAttendeeIds(allIdsArray);
+        db.attendees = (db.attendees || []).filter(a => a.event_id !== eventId);
+        db.resource_claims = (db.resource_claims || []).filter(c => c.event_id !== eventId);
+        db.track_access_logs = (db.track_access_logs || []).filter(l => l.event_id !== eventId);
+        db.workshop_access_logs = (db.workshop_access_logs || []).filter(l => l.event_id !== eventId);
+        if (!Array.isArray(db.audit_logs)) db.audit_logs = [];
+        db.audit_logs.unshift(auditEntry);
+        if (!Array.isArray(db.deleted_attendee_ids)) db.deleted_attendee_ids = [];
+        db.deleted_attendee_ids.push(...allIdsArray);
+
+        saveDb(db);
+        return count;
     },
 
     // ATOMIC CHECK-IN WITH 1-CHOICE MUTUALLY EXCLUSIVE SESSION ALLOCATION (TRACK OR WORKSHOP)
@@ -1912,6 +2154,7 @@ export const OnePassDB = {
         }
         return this.withLock(`event_${eventId}_checkin`, async () => {
             const db = loadDb();
+            const liveAttendees = await fetchLiveAttendeesFromSupabase(eventId);
             const now = new Date().toISOString();
             const effectiveRole = volunteerRole || (actorName.toLowerCase().includes('admin') ? 'ADMIN' : 'VOLUNTEER');
             let count = 0;
@@ -1952,10 +2195,20 @@ export const OnePassDB = {
                     }
                 }
 
+                if (idx === -1) {
+                    const fromLive = liveAttendees.find(a =>
+                        a.id === idToFind || a.booking_id === idToFind || a.qr_identifier === idToFind
+                    );
+                    if (fromLive) {
+                        db.attendees.push({ ...fromLive });
+                        idx = db.attendees.length - 1;
+                    }
+                }
+
                 if (idx === -1) continue;
 
                 const prev = db.attendees[idx];
-                db.attendees[idx] = {
+                const updated = {
                     ...prev,
                     check_in_status: 'NOT_CHECKED_IN',
                     check_in_time: null,
@@ -1966,6 +2219,7 @@ export const OnePassDB = {
                     checked_in_by_role: null,
                     updated_at: now
                 };
+                db.attendees[idx] = updated;
 
                 // Clear food & swag resource claims for this attendee
                 if (!Array.isArray(db.resource_claims)) db.resource_claims = [];
@@ -2004,7 +2258,8 @@ export const OnePassDB = {
                 db.audit_logs.unshift(auditEntry);
                 auditEntries.push(auditEntry);
 
-                updatedAttendees.push(db.attendees[idx]);
+                registerUpdatedAttendee(updated);
+                updatedAttendees.push(updated);
                 count++;
             }
 
@@ -2028,31 +2283,82 @@ export const OnePassDB = {
         }
         return this.withLock(`event_${eventId}_checkin`, async () => {
             const db = loadDb();
+            const liveAttendees = await fetchLiveAttendeesFromSupabase(eventId);
             const now = new Date().toISOString();
             const effectiveRole = volunteerRole || (actorName.toLowerCase().includes('admin') ? 'ADMIN' : 'VOLUNTEER');
             let count = 0;
             const updatedAttendees = [];
             const auditEntries = [];
 
-            for (const attendeeId of attendeeIds) {
-                let idx = db.attendees.findIndex(a => a.id === attendeeId && a.event_id === eventId);
-                if (idx === -1) {
-                    idx = db.attendees.findIndex(a => a.id === attendeeId || a.booking_id === attendeeId || a.qr_identifier === attendeeId);
+            // If neither track nor workshop is specified, fallback to first available track in event
+            let finalTrackId = trackId || null;
+            let finalWorkshopId = workshopId || null;
+            if (!finalTrackId && !finalWorkshopId) {
+                const defaultTrack = (db.tracks || []).find(t => t.event_id === eventId);
+                if (defaultTrack) {
+                    finalTrackId = defaultTrack.id;
                 }
+            }
+
+            for (const attendeeId of attendeeIds) {
+                const idToFind = (attendeeId || '').toString().trim();
+                const idLower = idToFind.toLowerCase();
+
+                let idx = db.attendees.findIndex(a => 
+                    (a.id === idToFind || 
+                     a.booking_id === idToFind || 
+                     a.qr_identifier === idToFind || 
+                     a.qr_token === idToFind || 
+                     a.registration_id === idToFind ||
+                     (a.booking_id && a.booking_id.toLowerCase() === idLower) ||
+                     (a.qr_identifier && a.qr_identifier.toLowerCase() === idLower) ||
+                     (a.qr_token && a.qr_token.toLowerCase() === idLower) ||
+                     (a.registration_id && a.registration_id.toLowerCase() === idLower)
+                    ) && a.event_id === eventId
+                );
+
+                if (idx === -1) {
+                    idx = db.attendees.findIndex(a => 
+                        a.id === idToFind || 
+                        a.booking_id === idToFind || 
+                        a.qr_identifier === idToFind || 
+                        a.qr_token === idToFind || 
+                        a.registration_id === idToFind ||
+                        (a.booking_id && a.booking_id.toLowerCase() === idLower) ||
+                        (a.qr_identifier && a.qr_identifier.toLowerCase() === idLower) ||
+                        (a.qr_token && a.qr_token.toLowerCase() === idLower) ||
+                        (a.registration_id && a.registration_id.toLowerCase() === idLower)
+                    );
+                    if (idx !== -1) {
+                        db.attendees[idx].event_id = eventId;
+                    }
+                }
+
+                if (idx === -1) {
+                    const fromLive = liveAttendees.find(a =>
+                        a.id === idToFind || a.booking_id === idToFind || a.qr_identifier === idToFind
+                    );
+                    if (fromLive) {
+                        db.attendees.push({ ...fromLive });
+                        idx = db.attendees.length - 1;
+                    }
+                }
+
                 if (idx === -1) continue;
 
                 const prev = db.attendees[idx];
-                db.attendees[idx] = {
+                const updated = {
                     ...prev,
                     check_in_status: 'CHECKED_IN',
-                    check_in_time: now,
-                    assigned_track_id: trackId || null,
-                    assigned_workshop_id: workshopId || null,
+                    check_in_time: prev.check_in_time || now,
+                    assigned_track_id: finalTrackId,
+                    assigned_workshop_id: finalWorkshopId,
                     checked_in_by_id: volunteerId || null,
                     checked_in_by_name: actorName || 'Volunteer',
                     checked_in_by_role: effectiveRole,
                     updated_at: now
                 };
+                db.attendees[idx] = updated;
 
                 const auditEntry = {
                     id: `aud_${crypto.randomBytes(6).toString('hex')}`,
@@ -2065,8 +2371,8 @@ export const OnePassDB = {
                     entity_id: prev.id,
                     metadata: {
                         attendee_name: prev.name,
-                        assigned_track_id: trackId,
-                        assigned_workshop_id: workshopId,
+                        assigned_track_id: finalTrackId,
+                        assigned_workshop_id: finalWorkshopId,
                         checked_in_by: actorName,
                         bulk: true
                     },
@@ -2077,7 +2383,8 @@ export const OnePassDB = {
                 db.audit_logs.unshift(auditEntry);
                 auditEntries.push(auditEntry);
 
-                updatedAttendees.push(db.attendees[idx]);
+                registerUpdatedAttendee(updated);
+                updatedAttendees.push(updated);
                 count++;
             }
 
@@ -2221,13 +2528,21 @@ export const OnePassDB = {
         if (!Array.isArray(db.track_access_logs)) db.track_access_logs = [];
         db.track_access_logs.unshift(logEntry);
         saveDb(db);
+        await upsertToSupabaseDirect('onepass_track_access_logs', logEntry);
+
+        const enrichedAttendee = {
+            ...attendee,
+            counter: attendee.counter || (attendee.counter_number ? `Counter ${attendee.counter_number}` : null),
+            counter_number: attendee.counter_number || null,
+            counter_category: attendee.counter_category || null
+        };
 
         return {
             granted: true,
             already_checked_in: true,
             code: 'ALREADY_CHECKED_IN',
             message: `Attendee is already checked in to ${track.name}. Access re-verified & granted.`,
-            attendee,
+            attendee: enrichedAttendee,
             track
         };
     },
@@ -2279,6 +2594,7 @@ export const OnePassDB = {
             if (!Array.isArray(db.workshop_access_logs)) db.workshop_access_logs = [];
             db.workshop_access_logs.unshift(logEntry);
             saveDb(db);
+            await upsertToSupabaseDirect('onepass_workshop_access_logs', logEntry);
 
             return {
                 granted: true,
@@ -2325,23 +2641,72 @@ export const OnePassDB = {
         if (!Array.isArray(db.workshop_access_logs)) db.workshop_access_logs = [];
         db.workshop_access_logs.unshift(logEntry);
         saveDb(db);
+        await upsertToSupabaseDirect('onepass_workshop_access_logs', logEntry);
+
+        const enrichedAttendee = {
+            ...attendee,
+            counter: attendee.counter || (attendee.counter_number ? `Counter ${attendee.counter_number}` : null),
+            counter_number: attendee.counter_number || null,
+            counter_category: attendee.counter_category || null
+        };
 
         return {
             granted: true,
             already_checked_in: true,
             code: 'ALREADY_CHECKED_IN',
             message: `Attendee is already checked in to ${workshop.name}. Access re-verified & granted.`,
-            attendee,
+            attendee: enrichedAttendee,
             workshop
         };
     },
 
     // ATOMIC RESOURCE CLAIM (FOOD / SWAG / OTHER)
-    async claimResource({ eventId, qrToken, resourceId, volunteerId, volunteerName }) {
+    async claimResource({ eventId, qrToken, attendeeId, resourceId, volunteerId, volunteerName }) {
         return this.withLock(`claim_res_${resourceId}`, async () => {
             const db = loadDb();
-            const attendee = this.getAttendeeByQR(eventId, qrToken);
-            const resource = db.resources.find(r => r.id === resourceId && r.event_id === eventId);
+            let attendee = null;
+            if (attendeeId) {
+                attendee = (db.attendees || []).find(a => a.id === attendeeId && a.event_id === eventId);
+                if (!attendee && supabase) {
+                    try {
+                        const liveAttendees = await fetchLiveAttendeesFromSupabase(eventId);
+                        attendee = liveAttendees.find(a => a.id === attendeeId);
+                    } catch (e) {
+                        console.warn('[OnePass DB] Supabase live attendee lookup by ID warning:', e.message);
+                    }
+                }
+            }
+            if (!attendee && qrToken) {
+                attendee = this.getAttendeeByQR(eventId, qrToken);
+                if (!attendee && supabase) {
+                    try {
+                        const liveAttendees = await fetchLiveAttendeesFromSupabase(eventId);
+                        const cleanQR = (qrToken || '').trim().toLowerCase();
+                        attendee = liveAttendees.find(a =>
+                            (a.qr_identifier && a.qr_identifier.toLowerCase() === cleanQR) ||
+                            (a.booking_id && a.booking_id.toLowerCase() === cleanQR) ||
+                            (a.email && a.email.toLowerCase() === cleanQR) ||
+                            (a.name && a.name.toLowerCase() === cleanQR) ||
+                            (a.phone && a.phone.toLowerCase() === cleanQR) ||
+                            (a.id && a.id.toLowerCase() === cleanQR)
+                        );
+                    } catch (e) {
+                        console.warn('[OnePass DB] Supabase live attendee lookup in claimResource warning:', e.message);
+                    }
+                }
+            }
+
+            let resource = (db.resources || []).find(r => r.id === resourceId && r.event_id === eventId);
+            if (!resource) {
+                resource = (db.resources || []).find(r => r.id === resourceId);
+            }
+            if (!resource && supabase) {
+                try {
+                    const { data: cloudRes } = await supabase.from('onepass_resources').select('*').eq('id', resourceId).maybeSingle();
+                    if (cloudRes) resource = cloudRes;
+                } catch (e) {}
+            }
+
             const now = new Date().toISOString();
 
             if (!resource) {
@@ -2349,7 +2714,7 @@ export const OnePassDB = {
             }
 
             if (!attendee) {
-                return { success: false, code: 'INVALID_QR', message: 'QR code not recognized in this event.' };
+                return { success: false, code: 'INVALID_QR', message: 'Attendee not recognized in this event.' };
             }
 
             if (attendee.check_in_status !== 'CHECKED_IN' || (!attendee.assigned_track_id && !attendee.assigned_workshop_id)) {
@@ -2362,7 +2727,17 @@ export const OnePassDB = {
             }
 
             // Check if already claimed
-            const existingClaims = db.resource_claims.filter(c => c.resource_id === resourceId && c.attendee_id === attendee.id);
+            let existingClaims = (db.resource_claims || []).filter(c => c.resource_id === resourceId && c.attendee_id === attendee.id);
+            if (supabase) {
+                try {
+                    const { data: cloudClaims } = await supabase.from('onepass_resource_claims').select('*').eq('resource_id', resourceId).eq('attendee_id', attendee.id);
+                    if (Array.isArray(cloudClaims) && cloudClaims.length > 0) {
+                        existingClaims = cloudClaims;
+                    }
+                } catch (e) {
+                    console.warn('[OnePass DB] Supabase claim check warning:', e.message);
+                }
+            }
             const claimLimit = resource.claim_limit || 1;
 
             if (existingClaims.length >= claimLimit) {
@@ -2379,7 +2754,13 @@ export const OnePassDB = {
 
             // Check capacity limit if set
             if (resource.capacity) {
-                const totalClaims = db.resource_claims.filter(c => c.resource_id === resourceId).length;
+                let totalClaims = (db.resource_claims || []).filter(c => c.resource_id === resourceId).length;
+                if (supabase) {
+                    try {
+                        const { count } = await supabase.from('onepass_resource_claims').select('*', { count: 'exact', head: true }).eq('resource_id', resourceId);
+                        if (typeof count === 'number') totalClaims = count;
+                    } catch (e) {}
+                }
                 if (totalClaims >= resource.capacity) {
                     return {
                         success: false,
@@ -2400,6 +2781,7 @@ export const OnePassDB = {
                 timestamp: now,
                 status: 'CLAIMED'
             };
+            if (!Array.isArray(db.resource_claims)) db.resource_claims = [];
             db.resource_claims.push(newClaim);
 
             // Audit log
@@ -2421,6 +2803,7 @@ export const OnePassDB = {
                 timestamp: now,
                 result: 'SUCCESS'
             };
+            if (!Array.isArray(db.audit_logs)) db.audit_logs = [];
             db.audit_logs.unshift(auditEntry);
 
             saveDb(db);
@@ -2434,6 +2817,244 @@ export const OnePassDB = {
                 attendee,
                 resource,
                 claim: newClaim
+            };
+        });
+    },
+
+    // BATCH RESOURCE CLAIM FOR CHECKED-IN ATTENDEES
+    async claimResourceBatch({ eventId, attendeeIds = [], resourceId, volunteerId, volunteerName }) {
+        return this.withLock(`claim_res_${resourceId}`, async () => {
+            const db = loadDb();
+            let resource = (db.resources || []).find(r => r.id === resourceId && r.event_id === eventId);
+            if (!resource) {
+                resource = (db.resources || []).find(r => r.id === resourceId);
+            }
+            if (!resource && supabase) {
+                try {
+                    const { data: cloudRes } = await supabase.from('onepass_resources').select('*').eq('id', resourceId).maybeSingle();
+                    if (cloudRes) resource = cloudRes;
+                } catch (e) {}
+            }
+
+            if (!resource) {
+                return { success: false, code: 'RESOURCE_NOT_FOUND', message: 'Resource not found.' };
+            }
+
+            const liveAttendees = await fetchLiveAttendeesFromSupabase(eventId);
+            let existingClaims = (db.resource_claims || []).filter(c => c.resource_id === resourceId && c.event_id === eventId);
+            if (supabase) {
+                try {
+                    const { data: cloudClaims } = await supabase.from('onepass_resource_claims').select('*').eq('resource_id', resourceId);
+                    if (Array.isArray(cloudClaims) && cloudClaims.length > 0) {
+                        existingClaims = cloudClaims;
+                    }
+                } catch (e) {}
+            }
+
+            const existingClaimedAttendeeIds = new Set(existingClaims.map(c => c.attendee_id));
+            const now = new Date().toISOString();
+            const newClaims = [];
+            const newAudits = [];
+            const claimedAttendees = [];
+            let skippedAlreadyClaimed = 0;
+            let skippedNotCheckedIn = 0;
+
+            for (const attId of attendeeIds) {
+                const attendee = liveAttendees.find(a => a.id === attId);
+                if (!attendee) continue;
+
+                if (attendee.check_in_status !== 'CHECKED_IN' || (!attendee.assigned_track_id && !attendee.assigned_workshop_id)) {
+                    skippedNotCheckedIn++;
+                    continue;
+                }
+
+                if (existingClaimedAttendeeIds.has(attendee.id)) {
+                    skippedAlreadyClaimed++;
+                    continue;
+                }
+
+                // Check capacity limit
+                if (resource.capacity && (existingClaims.length + newClaims.length) >= resource.capacity) {
+                    break;
+                }
+
+                const newClaim = {
+                    id: `clm_${crypto.randomBytes(6).toString('hex')}`,
+                    event_id: eventId,
+                    resource_id: resourceId,
+                    attendee_id: attendee.id,
+                    volunteer_id: volunteerId || null,
+                    timestamp: now,
+                    status: 'CLAIMED'
+                };
+                newClaims.push(newClaim);
+                existingClaimedAttendeeIds.add(attendee.id);
+                claimedAttendees.push(attendee);
+
+                const auditEntry = {
+                    id: `aud_${crypto.randomBytes(6).toString('hex')}`,
+                    event_id: eventId,
+                    actor_id: volunteerId,
+                    actor_name: volunteerName || 'Volunteer',
+                    actor_role: 'VOLUNTEER',
+                    action: 'CLAIM_RESOURCE_BATCH',
+                    entity_type: 'RESOURCE',
+                    entity_id: resourceId,
+                    metadata: {
+                        resource_name: resource.name,
+                        resource_type: resource.type,
+                        attendee_name: attendee.name,
+                        attendee_id: attendee.id
+                    },
+                    timestamp: now,
+                    result: 'SUCCESS'
+                };
+                newAudits.push(auditEntry);
+            }
+
+            if (newClaims.length > 0) {
+                if (!Array.isArray(db.resource_claims)) db.resource_claims = [];
+                db.resource_claims.push(...newClaims);
+                if (!Array.isArray(db.audit_logs)) db.audit_logs = [];
+                db.audit_logs.unshift(...newAudits);
+                saveDb(db);
+                await upsertToSupabaseDirect('onepass_resource_claims', newClaims);
+                await upsertToSupabaseDirect('onepass_audit_logs', newAudits);
+            }
+
+            return {
+                success: true,
+                claimed_count: newClaims.length,
+                already_claimed_count: skippedAlreadyClaimed,
+                skipped_not_checked_in: skippedNotCheckedIn,
+                resource,
+                claimed_attendees: claimedAttendees
+            };
+        });
+    },
+
+    // REVERT / UNDO RESOURCE CLAIM
+    async revertResourceClaim({ eventId, resourceId, attendeeId, claimId, volunteerId, volunteerName }) {
+        return this.withLock(`claim_res_${resourceId}`, async () => {
+            const db = loadDb();
+            const now = new Date().toISOString();
+
+            let targetClaim = null;
+            if (claimId) {
+                targetClaim = (db.resource_claims || []).find(c => c.id === claimId);
+            }
+            if (!targetClaim && attendeeId && resourceId) {
+                targetClaim = (db.resource_claims || []).find(c => c.attendee_id === attendeeId && c.resource_id === resourceId);
+            }
+
+            // Remove from local memory
+            if (claimId) {
+                db.resource_claims = (db.resource_claims || []).filter(c => c.id !== claimId);
+            } else if (attendeeId && resourceId) {
+                db.resource_claims = (db.resource_claims || []).filter(c => !(c.attendee_id === attendeeId && c.resource_id === resourceId));
+            }
+
+            // Delete from Supabase
+            if (supabase) {
+                try {
+                    if (claimId) {
+                        await supabase.from('onepass_resource_claims').delete().eq('id', claimId);
+                    } else if (attendeeId && resourceId) {
+                        await supabase.from('onepass_resource_claims').delete().eq('attendee_id', attendeeId).eq('resource_id', resourceId);
+                    }
+                } catch (e) {
+                    console.warn('[OnePass DB] Supabase revertResourceClaim delete error:', e.message);
+                }
+            }
+
+            const resource = (db.resources || []).find(r => r.id === resourceId);
+            const attendee = (db.attendees || []).find(a => a.id === attendeeId);
+
+            // Audit log
+            const auditEntry = {
+                id: `aud_${crypto.randomBytes(6).toString('hex')}`,
+                event_id: eventId,
+                actor_id: volunteerId || null,
+                actor_name: volunteerName || 'Admin / Volunteer',
+                actor_role: 'VOLUNTEER',
+                action: 'REVERT_RESOURCE_CLAIM',
+                entity_type: 'RESOURCE',
+                entity_id: resourceId,
+                metadata: {
+                    resource_name: resource?.name,
+                    resource_type: resource?.type,
+                    attendee_name: attendee?.name,
+                    attendee_id: attendeeId,
+                    claim_id: claimId || targetClaim?.id
+                },
+                timestamp: now,
+                result: 'SUCCESS'
+            };
+            if (!Array.isArray(db.audit_logs)) db.audit_logs = [];
+            db.audit_logs.unshift(auditEntry);
+
+            saveDb(db);
+            await upsertToSupabaseDirect('onepass_audit_logs', auditEntry);
+
+            return {
+                success: true,
+                message: `Successfully reverted ${resource?.name || 'resource'} claim for ${attendee?.name || 'attendee'}.`,
+                attendee,
+                resource
+            };
+        });
+    },
+
+    // BATCH REVERT RESOURCE CLAIMS
+    async revertResourceClaimBatch({ eventId, resourceId, attendeeIds = [], volunteerId, volunteerName }) {
+        return this.withLock(`claim_res_${resourceId}`, async () => {
+            const db = loadDb();
+            const now = new Date().toISOString();
+            const attIdSet = new Set(attendeeIds);
+
+            // Remove from local memory
+            db.resource_claims = (db.resource_claims || []).filter(c => !(c.resource_id === resourceId && attIdSet.has(c.attendee_id)));
+
+            // Delete from Supabase
+            if (supabase && attendeeIds.length > 0) {
+                try {
+                    await supabase.from('onepass_resource_claims').delete().eq('resource_id', resourceId).in('attendee_id', attendeeIds);
+                } catch (e) {
+                    console.warn('[OnePass DB] Supabase batch revertResourceClaim error:', e.message);
+                }
+            }
+
+            const resource = (db.resources || []).find(r => r.id === resourceId);
+
+            // Audit log
+            const auditEntry = {
+                id: `aud_${crypto.randomBytes(6).toString('hex')}`,
+                event_id: eventId,
+                actor_id: volunteerId || null,
+                actor_name: volunteerName || 'Admin / Volunteer',
+                actor_role: 'VOLUNTEER',
+                action: 'BATCH_REVERT_RESOURCE_CLAIMS',
+                entity_type: 'RESOURCE',
+                entity_id: resourceId,
+                metadata: {
+                    resource_name: resource?.name,
+                    resource_type: resource?.type,
+                    reverted_count: attendeeIds.length,
+                    attendee_ids: attendeeIds
+                },
+                timestamp: now,
+                result: 'SUCCESS'
+            };
+            if (!Array.isArray(db.audit_logs)) db.audit_logs = [];
+            db.audit_logs.unshift(auditEntry);
+
+            saveDb(db);
+            await upsertToSupabaseDirect('onepass_audit_logs', auditEntry);
+
+            return {
+                success: true,
+                reverted_count: attendeeIds.length,
+                resource
             };
         });
     },
@@ -2534,31 +3155,120 @@ export const OnePassDB = {
         return list.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
     },
 
-    // LIVE DASHBOARD METRICS
-    getLiveMetrics(eventId) {
+    // LIVE DASHBOARD METRICS (Live Cloud Query)
+    async getLiveMetrics(eventId) {
+        // Fetch live attendees directly from Supabase
+        const attendees = await fetchLiveAttendeesFromSupabase(eventId);
+        
+        let event = null;
+        let tracks = [];
+        let workshops = [];
+        let resources = [];
+        let resourceClaims = [];
+        let trackAccessLogs = [];
+        let recentAudits = [];
+
+        if (supabase) {
+            try {
+                const [
+                    evtRes,
+                    trksRes,
+                    wksRes,
+                    resRes,
+                    claimsRes,
+                    trackLogsRes,
+                    auditsRes
+                ] = await Promise.allSettled([
+                    supabase.from('onepass_events').select('*').eq('id', eventId).single(),
+                    supabase.from('onepass_tracks').select('*').eq('event_id', eventId),
+                    supabase.from('onepass_workshops').select('*').eq('event_id', eventId),
+                    supabase.from('onepass_resources').select('*').eq('event_id', eventId),
+                    supabase.from('onepass_resource_claims').select('*').eq('event_id', eventId),
+                    supabase.from('onepass_track_access_logs').select('id, result').eq('event_id', eventId),
+                    supabase.from('onepass_audit_logs').select('*').or(`event_id.eq.${eventId},event_id.eq.GLOBAL`).order('timestamp', { ascending: false }).limit(15)
+                ]);
+
+                if (evtRes.status === 'fulfilled' && evtRes.value.data) event = evtRes.value.data;
+                if (trksRes.status === 'fulfilled' && Array.isArray(trksRes.value.data)) tracks = trksRes.value.data;
+                if (wksRes.status === 'fulfilled' && Array.isArray(wksRes.value.data)) workshops = wksRes.value.data;
+                if (resRes.status === 'fulfilled' && Array.isArray(resRes.value.data)) resources = resRes.value.data;
+                if (claimsRes.status === 'fulfilled' && Array.isArray(claimsRes.value.data)) resourceClaims = claimsRes.value.data;
+                if (trackLogsRes.status === 'fulfilled' && Array.isArray(trackLogsRes.value.data)) trackAccessLogs = trackLogsRes.value.data;
+                if (auditsRes.status === 'fulfilled' && Array.isArray(auditsRes.value.data)) recentAudits = auditsRes.value.data;
+            } catch (e) {
+                console.warn('[OnePass DB] Supabase getLiveMetrics partial query warning:', e.message);
+            }
+        }
+
         const db = loadDb();
-        const event = db.events.find(e => e.id === eventId);
+        if (!event) event = (db.events || []).find(e => e.id === eventId);
         if (!event) return null;
 
-        const attendees = db.attendees.filter(a => a.event_id === eventId);
+        if (tracks.length === 0) tracks = (db.tracks || []).filter(t => t.event_id === eventId);
+        if (workshops.length === 0) workshops = (db.workshops || []).filter(w => w.event_id === eventId);
+        if (resources.length === 0) resources = (db.resources || []).filter(r => r.event_id === eventId);
+        if (resourceClaims.length === 0) resourceClaims = (db.resource_claims || []).filter(c => c.event_id === eventId);
+        if (trackAccessLogs.length === 0) trackAccessLogs = (db.track_access_logs || []).filter(l => l.event_id === eventId);
+        if (recentAudits.length === 0) {
+            recentAudits = (Array.isArray(db.audit_logs) ? db.audit_logs : [])
+                .filter(l => l.event_id === eventId || l.event_id === 'GLOBAL')
+                .sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp))
+                .slice(0, 15);
+        }
+
         const totalAttendees = attendees.length;
         const checkedIn = attendees.filter(a => a.check_in_status === 'CHECKED_IN').length;
         const notCheckedIn = totalAttendees - checkedIn;
         const checkInRate = totalAttendees > 0 ? ((checkedIn / totalAttendees) * 100).toFixed(1) : 0;
 
-        const tracks = this.getTracks(eventId);
-        const workshops = this.getWorkshops(eventId);
-        const foodResources = this.getResources(eventId, 'FOOD');
-        const swagResources = this.getResources(eventId, 'SWAG');
+        const enrichedTracks = tracks.map(t => {
+            const occupancy = attendees.filter(a => a.assigned_track_id === t.id && a.check_in_status === 'CHECKED_IN').length;
+            const cap = parseInt(t.capacity, 10) || 100;
+            return {
+                ...t,
+                capacity: cap,
+                occupancy,
+                remaining: Math.max(0, cap - occupancy),
+                is_full: occupancy >= cap
+            };
+        });
 
-        const trackAccessLogs = (db.track_access_logs || []).filter(l => l.event_id === eventId);
+        const enrichedWorkshops = workshops.map(w => {
+            const occupancy = attendees.filter(a => a.assigned_workshop_id === w.id && a.check_in_status === 'CHECKED_IN').length;
+            const cap = parseInt(w.capacity, 10) || 50;
+            return {
+                ...w,
+                capacity: cap,
+                occupancy,
+                remaining: Math.max(0, cap - occupancy),
+                is_full: occupancy >= cap
+            };
+        });
+
+        const enrichedFood = resources.filter(r => r.type === 'FOOD').map(r => {
+            const claimsCount = resourceClaims.filter(c => c.resource_id === r.id).length;
+            const cap = r.capacity ? parseInt(r.capacity, 10) : null;
+            return {
+                ...r,
+                capacity: cap,
+                claims_count: claimsCount,
+                remaining: cap ? Math.max(0, cap - claimsCount) : null
+            };
+        });
+
+        const enrichedSwag = resources.filter(r => r.type === 'SWAG').map(r => {
+            const claimsCount = resourceClaims.filter(c => c.resource_id === r.id).length;
+            const cap = r.capacity ? parseInt(r.capacity, 10) : null;
+            return {
+                ...r,
+                capacity: cap,
+                claims_count: claimsCount,
+                remaining: cap ? Math.max(0, cap - claimsCount) : null
+            };
+        });
+
         const totalAccessAttempts = trackAccessLogs.length;
         const deniedAccessAttempts = trackAccessLogs.filter(l => l.result === 'DENIED').length;
-
-        const recentAudits = (Array.isArray(db.audit_logs) ? db.audit_logs : [])
-            .filter(l => l.event_id === eventId || l.event_id === 'GLOBAL')
-            .sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp))
-            .slice(0, 15);
 
         return {
             event,
@@ -2570,10 +3280,10 @@ export const OnePassDB = {
                 total_access_attempts: totalAccessAttempts,
                 denied_access_attempts: deniedAccessAttempts
             },
-            tracks,
-            workshops,
-            food: foodResources,
-            swag: swagResources,
+            tracks: enrichedTracks,
+            workshops: enrichedWorkshops,
+            food: enrichedFood,
+            swag: enrichedSwag,
             recent_activity: recentAudits
         };
     },

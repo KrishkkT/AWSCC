@@ -1,4 +1,4 @@
-import { PDFDocument, rgb, StandardFonts } from 'pdf-lib';
+import html2canvas from 'html2canvas';
 import jsPDF from 'jspdf';
 
 export const generateProfessionalReport = async (data, title = "System Report", chartImages = []) => {
@@ -49,7 +49,7 @@ export const generateProfessionalReport = async (data, title = "System Report", 
     doc.addPage();
     doc.setFillColor(...bgLight);
     doc.rect(0, 0, width, height, 'F');
-    
+
     doc.setFillColor(...brandNavy);
     doc.rect(0, 0, width, 40, 'F');
     doc.setTextColor(255, 255, 255);
@@ -69,12 +69,12 @@ export const generateProfessionalReport = async (data, title = "System Report", 
     doc.line(20, 65, 80, 65);
 
     let yPos = 85;
-    
+
     doc.setFontSize(11);
     Object.entries(data).forEach(([key, value]) => {
         doc.setFillColor(255, 255, 255);
         doc.rect(20, yPos - 8, width - 40, 16, 'F');
-        
+
         doc.setDrawColor(230, 230, 230);
         doc.setLineWidth(0.1);
         doc.line(20, yPos + 8, width - 20, yPos + 8);
@@ -85,11 +85,11 @@ export const generateProfessionalReport = async (data, title = "System Report", 
 
         doc.setFont('helvetica', 'normal');
         doc.setTextColor(...textGray);
-        
+
         const valStr = String(value);
         const splitText = doc.splitTextToSize(valStr, width - 120);
         doc.text(splitText, 100, yPos + 2);
-        
+
         yPos += 16 + (splitText.length > 1 ? (splitText.length - 1) * 5 : 0);
 
         if (yPos > height - 40) {
@@ -112,7 +112,7 @@ export const generateProfessionalReport = async (data, title = "System Report", 
         doc.setFont('helvetica', 'bold');
         doc.setFontSize(20);
         doc.text("VISUAL ANALYTICS", 20, 25);
-        
+
         let chartY = 60;
         chartImages.forEach((imgData, index) => {
             if (chartY + 100 > height - 30) {
@@ -121,14 +121,14 @@ export const generateProfessionalReport = async (data, title = "System Report", 
                 doc.rect(0, 0, width, height, 'F');
                 chartY = 30;
             }
-            
+
             doc.setFillColor(255, 255, 255);
             doc.setDrawColor(230, 230, 230);
             doc.setLineWidth(0.5);
             doc.rect(20, chartY, width - 40, 100, 'FD');
 
             doc.addImage(imgData, 'PNG', 25, chartY + 5, 160, 90);
-            
+
             chartY += 120;
         });
     }
@@ -140,12 +140,12 @@ export const generateProfessionalReport = async (data, title = "System Report", 
         doc.setFont('helvetica', 'normal');
         doc.setFontSize(9);
         doc.setTextColor(150, 150, 150);
-        
+
         doc.setDrawColor(200, 200, 200);
         doc.setLineWidth(0.5);
         doc.line(20, height - 20, width - 20, height - 20);
 
-        doc.text(`AWS Cloud Club DDU Admin Report`, 20, height - 12);
+        doc.text(`AWS SBG DDU Admin Report`, 20, height - 12);
         doc.text(`Page ${i} of ${pageCount}`, width - 20, height - 12, { align: 'right' });
     }
 
@@ -153,63 +153,230 @@ export const generateProfessionalReport = async (data, title = "System Report", 
 };
 
 /**
- * Generates a high-quality certificate PDF by stamping data onto a template.
- * @param {Object} certData - Certificate data (recipient_name, event_name, etc.)
+ * Default Certificate Typography & Layout settings
+ * Pre-tuned so long names fit single-line and multiline titles breathe nicely
  */
-export const generateCertificatePDF = async (certData) => {
+export const DEFAULT_CERT_LAYOUT = {
+    nameSize: 85,      // % scale (85% fits long recipient names cleanly on a single line)
+    nameY: 56.0,       // % from top (0-100)
+    introSize: 100,    // % scale
+    introY: 64.5,      // % from top (0-100)
+    titleSize: 100,    // % scale
+    titleY: 70.5       // % from top (0-100)
+};
+
+/**
+ * Parses certificate record or event string to extract intro text, event title, and stored layout metadata.
+ * Format support: "introText:::eventName" or "introText:::eventName:::layoutJson" or separate fields.
+ */
+export function parseCertificateEvent(certOrEventName, fallbackIntro = "for successfully attending the") {
+    let raw = '';
+    let directIntro = null;
+    let explicitLayout = null;
+
+    if (certOrEventName && typeof certOrEventName === 'object') {
+        raw = certOrEventName.event_name || certOrEventName.events?.title || '';
+        directIntro = certOrEventName.intro_text || certOrEventName.introText;
+        if (certOrEventName.layout && typeof certOrEventName.layout === 'object') {
+            explicitLayout = certOrEventName.layout;
+        }
+    } else if (typeof certOrEventName === 'string') {
+        raw = certOrEventName;
+    }
+
+    if (!raw) {
+        return {
+            introText: directIntro || fallbackIntro,
+            eventName: "AWS Community Event",
+            layout: explicitLayout || null
+        };
+    }
+
+    if (raw.includes(':::')) {
+        const parts = raw.split(':::');
+        let introText = parts[0].trim() || fallbackIntro;
+        let eventName = '';
+        let layout = explicitLayout || null;
+
+        if (parts.length >= 3) {
+            const lastPart = parts[parts.length - 1].trim();
+            if (lastPart.startsWith('{') && lastPart.endsWith('}')) {
+                try {
+                    layout = { ...(layout || {}), ...JSON.parse(lastPart) };
+                    eventName = parts.slice(1, parts.length - 1).join(':::').trim();
+                } catch (e) {
+                    eventName = parts.slice(1).join(':::').trim();
+                }
+            } else {
+                eventName = parts.slice(1).join(':::').trim();
+            }
+        } else {
+            eventName = parts[1].trim();
+        }
+
+        return {
+            introText: directIntro || introText || fallbackIntro,
+            eventName: eventName || "AWS Community Event",
+            layout
+        };
+    }
+
+    return {
+        introText: directIntro || fallbackIntro,
+        eventName: raw || "AWS Community Event",
+        layout: explicitLayout || null
+    };
+}
+
+/**
+ * Renders a pixel-perfect high-resolution (2475 x 1912.5) certificate canvas using DOM rendering.
+ * Matches 100% with the CertificateTemplate component on screen.
+ */
+export const renderCertificateCanvas = async (certData, customLayout = null) => {
+    if (typeof window === 'undefined') return null;
+
+    const parsed = parseCertificateEvent(certData);
+    const { introText, eventName, layout: parsedLayout } = parsed;
+    const recipientName = (certData.recipient_name || "Recipient").toUpperCase();
+
+    const activeLayout = {
+        nameSize: customLayout?.nameSize ?? certData?.layout?.nameSize ?? parsedLayout?.nameSize ?? DEFAULT_CERT_LAYOUT.nameSize,
+        nameY: customLayout?.nameY ?? certData?.layout?.nameY ?? parsedLayout?.nameY ?? DEFAULT_CERT_LAYOUT.nameY,
+        introSize: customLayout?.introSize ?? certData?.layout?.introSize ?? parsedLayout?.introSize ?? DEFAULT_CERT_LAYOUT.introSize,
+        introY: customLayout?.introY ?? certData?.layout?.introY ?? parsedLayout?.introY ?? DEFAULT_CERT_LAYOUT.introY,
+        titleSize: customLayout?.titleSize ?? certData?.layout?.titleSize ?? parsedLayout?.titleSize ?? DEFAULT_CERT_LAYOUT.titleSize,
+        titleY: customLayout?.titleY ?? certData?.layout?.titleY ?? parsedLayout?.titleY ?? DEFAULT_CERT_LAYOUT.titleY
+    };
+
+    // Off-screen full-resolution rendering container (2475 x 1912.5)
+    const container = document.createElement('div');
+    container.style.position = 'fixed';
+    container.style.left = '-99999px';
+    container.style.top = '0';
+    container.style.width = '2475px';
+    container.style.height = '1912.5px';
+    container.style.zIndex = '-99999';
+    container.style.overflow = 'hidden';
+    container.style.backgroundColor = '#070b12';
+    container.style.fontFamily = 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace';
+    container.style.boxSizing = 'border-box';
+
+    const namePx = ((activeLayout.nameSize / 100) * 3.15 * 24.75).toFixed(2);
+    const introPx = ((activeLayout.introSize / 100) * 1.05 * 24.75).toFixed(2);
+    const titlePx = ((activeLayout.titleSize / 100) * 1.30 * 24.75).toFixed(2);
+
+    container.innerHTML = `
+        <div style="position:relative;width:2475px;height:1912.5px;overflow:hidden;background-color:#070b12;font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace;box-sizing:border-box;">
+            <img src="/templates/attendee_template_blue.jpg" style="position:absolute;top:0;left:0;width:2475px;height:1912.5px;object-fit:contain;z-index:0;" />
+            <div style="position:absolute;inset:0;z-index:10;pointer-events:none;width:2475px;height:1912.5px;">
+                <div style="position:absolute;left:54%;top:${activeLayout.nameY}%;width:42%;text-align:center;padding:0 16px;display:flex;align-items:center;justify-content:center;transform:translateY(-50%);box-sizing:border-box;">
+                    <h1 style="color:#ffffff;font-weight:700;text-transform:uppercase;letter-spacing:-0.01em;line-height:1.1;text-shadow:0 2px 4px rgba(0,0,0,0.5);text-align:center;max-width:100%;word-break:break-word;margin:0;font-size:${namePx}px;font-family:inherit;">
+                        ${recipientName}
+                    </h1>
+                </div>
+                <div style="position:absolute;left:54%;top:${activeLayout.introY}%;width:42%;text-align:center;padding:0 16px;display:flex;align-items:center;justify-content:center;transform:translateY(-50%);box-sizing:border-box;">
+                    <p style="color:rgba(255,255,255,0.9);font-weight:500;letter-spacing:0;line-height:1.25;text-shadow:0 2px 4px rgba(0,0,0,0.5);text-align:center;max-width:100%;word-break:break-word;margin:0;font-size:${introPx}px;font-family:inherit;">
+                        ${introText}
+                    </p>
+                </div>
+                <div style="position:absolute;left:54%;top:${activeLayout.titleY}%;width:42%;text-align:center;padding:0 16px;display:flex;align-items:center;justify-content:center;transform:translateY(-50%);box-sizing:border-box;">
+                    <p style="color:#ffffff;font-weight:700;letter-spacing:0;line-height:1.25;text-shadow:0 2px 4px rgba(0,0,0,0.5);text-align:center;max-width:100%;word-break:break-word;margin:0;font-size:${titlePx}px;font-family:inherit;">
+                        ${eventName}
+                    </p>
+                </div>
+            </div>
+        </div>
+    `;
+
+    document.body.appendChild(container);
+
+    const img = container.querySelector('img');
+    if (img && !img.complete) {
+        await new Promise((resolve) => {
+            img.onload = resolve;
+            img.onerror = resolve;
+        });
+    }
+
+    if (document.fonts && document.fonts.ready) {
+        await document.fonts.ready;
+    }
+
+    try {
+        const target = container.firstElementChild || container;
+        const canvas = await html2canvas(target, {
+            scale: 1,
+            width: 2475,
+            height: 1912.5,
+            useCORS: true,
+            allowTaint: true,
+            backgroundColor: '#070b12',
+            logging: false,
+            imageTimeout: 15000
+        });
+        return canvas;
+    } finally {
+        if (container.parentNode) {
+            container.parentNode.removeChild(container);
+        }
+    }
+};
+
+/**
+ * Generates a high-quality certificate image (PNG Blob) identical to preview.
+ */
+export const generateCertificateImageBlob = async (certData, customLayout = null) => {
+    if (!certData) return null;
+    const canvas = await renderCertificateCanvas(certData, customLayout);
+    if (!canvas) throw new Error("Failed to render certificate canvas");
+
+    return new Promise((resolve, reject) => {
+        canvas.toBlob((blob) => {
+            if (blob) resolve(blob);
+            else reject(new Error("Failed to create PNG blob"));
+        }, 'image/png', 0.98);
+    });
+};
+
+/**
+ * Generates a high-quality certificate PDF Blob identical to preview.
+ */
+export const generateCertificatePDFBlob = async (certData, customLayout = null) => {
+    if (!certData) return null;
+    const canvas = await renderCertificateCanvas(certData, customLayout);
+    if (!canvas) throw new Error("Failed to render certificate canvas");
+
+    const pdf = new jsPDF({
+        orientation: 'landscape',
+        unit: 'px',
+        format: [2475, 1912.5],
+        hotfixes: ['px_scaling']
+    });
+
+    const imgData = canvas.toDataURL('image/jpeg', 0.98);
+    pdf.addImage(imgData, 'JPEG', 0, 0, 2475, 1912.5);
+
+    return pdf.output('blob');
+};
+
+/**
+ * Generates certificate PDF bytes for compatibility.
+ */
+export const generateCertificatePDFBytes = async (certData, customLayout = null) => {
+    const blob = await generateCertificatePDFBlob(certData, customLayout);
+    if (!blob) return null;
+    const buffer = await blob.arrayBuffer();
+    return new Uint8Array(buffer);
+};
+
+/**
+ * Generates and downloads a high-quality certificate PDF.
+ */
+export const generateCertificatePDF = async (certData, customLayout = null) => {
     if (!certData) return;
 
     try {
-        // 1. Fetch the template PDF
-        const templateFile = certData.template === 'purple' 
-            ? 'attendee_template_purple.pdf' 
-            : 'attendee_template_green.pdf';
-            
-        const response = await fetch(`/templates/${templateFile}`);
-        if (!response.ok) throw new Error(`Template not found: ${templateFile}`);
-        const existingPdfBytes = await response.arrayBuffer();
-
-        // 2. Load the PDF
-        const pdfDoc = await PDFDocument.load(existingPdfBytes);
-        const font = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
-        const pages = pdfDoc.getPages();
-        const firstPage = pages[0];
-        const { width, height } = firstPage.getSize();
-
-        // 3. Draw Dynamic Text - FINAL CALIBRATION
-        // Coordinates restored to better matching positions based on user feedback
-
-        // Recipient Name - UPPERCASE & BOLD
-        const recipientName = (certData.recipient_name || "Recipient").toUpperCase();
-        
-        // Dynamic font-sizing based on name length to prevent overlap and text clipping
-        const nameLength = recipientName.length;
-        let nameFontSize = 26;
-        if (nameLength > 25) {
-            nameFontSize = 16;
-        } else if (nameLength > 18) {
-            nameFontSize = 20;
-        } else if (nameLength > 12) {
-            nameFontSize = 23;
-        }
-
-        const nameTextWidth = font.widthOfTextAtSize(recipientName, nameFontSize);
-        
-        // Color selection: Green (#00B77A) for Green template, Black for Purple template
-        const isGreenTemplate = certData.template !== 'purple';
-        const nameColor = isGreenTemplate ? rgb(0, 0.71, 0.48) : rgb(0, 0, 0);
-
-        firstPage.drawText(recipientName, {
-            x: 762.5 - nameTextWidth / 2,
-            y: height * 0.40, // Positioned on the right side below "Proudly presented to"
-            size: nameFontSize,
-            font: font,
-            color: nameColor,
-        });
-
-        // 4. Save and Download
-        const pdfBytes = await pdfDoc.save();
-        const blob = new Blob([pdfBytes], { type: 'application/pdf' });
+        const blob = await generateCertificatePDFBlob(certData, customLayout);
         const url = URL.createObjectURL(blob);
         const link = document.createElement('a');
         link.href = url;
@@ -217,7 +384,7 @@ export const generateCertificatePDF = async (certData) => {
         link.click();
         URL.revokeObjectURL(url);
     } catch (err) {
-        console.error("Advanced PDF Generation failed:", err);
+        console.error("Certificate PDF Generation failed:", err);
         throw err;
     }
 };

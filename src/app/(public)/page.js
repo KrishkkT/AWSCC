@@ -18,8 +18,11 @@ if (typeof window !== "undefined") {
 export default function Home() {
     const containerRef = useRef(null);
     const [galleryPhotos, setGalleryPhotos] = useState([]);
-    const [events, setEvents] = useState([]);
-    const [communityEvent, setCommunityEvent] = useState(null);
+    const [upcomingEvents, setUpcomingEvents] = useState([]);
+    const [pastEvents, setPastEvents] = useState([]);
+    const [activeCommunityEvent, setActiveCommunityEvent] = useState(null);
+    const [pastCommunityEvents, setPastCommunityEvents] = useState([]);
+    const [eventTab, setEventTab] = useState('upcoming');
     const [advisoryMembers, setAdvisoryMembers] = useState([]);
     const [teamMembers, setTeamMembers] = useState([]);
     const [foundingMembers, setFoundingMembers] = useState([]);
@@ -37,78 +40,147 @@ export default function Home() {
         return () => window.removeEventListener('resize', handleResize);
     }, []);
 
+    // 1. Instant cache hydration for 0ms load on reload / slow network
     useEffect(() => {
+        try {
+            const cached = localStorage.getItem('awscc_home_cache_v1');
+            if (cached) {
+                const parsed = JSON.parse(cached);
+                if (parsed.galleryPhotos?.length) setGalleryPhotos(parsed.galleryPhotos);
+                if (parsed.upcomingEvents?.length) setUpcomingEvents(parsed.upcomingEvents);
+                if (parsed.pastEvents?.length) setPastEvents(parsed.pastEvents);
+                if (parsed.activeCommunityEvent) setActiveCommunityEvent(parsed.activeCommunityEvent);
+                if (parsed.pastCommunityEvents?.length) setPastCommunityEvents(parsed.pastCommunityEvents);
+                if (parsed.advisoryMembers?.length) setAdvisoryMembers(parsed.advisoryMembers);
+                if (parsed.teamMembers?.length) setTeamMembers(parsed.teamMembers);
+                if (parsed.foundingMembers?.length) setFoundingMembers(parsed.foundingMembers);
+                if (parsed.showGlimpseGallery !== undefined) setShowGlimpseGallery(parsed.showGlimpseGallery);
+            }
+        } catch (e) {
+            // Ignore storage parse errors
+        }
+    }, []);
+
+    // 2. Parallel background fetch with timeout
+    useEffect(() => {
+        let isMounted = true;
+
+        const withTimeout = (promise, ms = 7000) => {
+            return Promise.race([
+                promise,
+                new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), ms))
+            ]);
+        };
+
         const fetchData = async () => {
             try {
                 const { createClient } = await import("@/utils/supabase/client");
                 const supabase = createClient();
 
-                const { data: galleryData } = await supabase.from('home_gallery').select('*').order('created_at', { ascending: false }).limit(20);
-                let photos = [];
-                if (galleryData && galleryData.length > 0) {
-                    photos = galleryData;
+                // Run ALL 7 queries concurrently in parallel
+                const results = await Promise.allSettled([
+                    withTimeout(supabase.from('home_gallery').select('*').order('created_at', { ascending: false }).limit(20)),
+                    withTimeout(supabase.from('global_settings').select('show_glimpse_gallery').single()),
+                    withTimeout(supabase.from('events').select('*').in('status', ['upcoming', 'active']).order('date', { ascending: true })),
+                    withTimeout(supabase.from('events').select('*').in('status', ['completed', 'past']).order('date', { ascending: false })),
+                    withTimeout(supabase.from('community_events').select('*').eq('is_active', true).order('year', { ascending: false }).limit(1).maybeSingle()),
+                    withTimeout(supabase.from('community_events').select('*').eq('is_active', false).order('year', { ascending: false })),
+                    withTimeout(supabase.from('team_members').select('*').order('display_order', { ascending: true }).order('created_at', { ascending: true }))
+                ]);
+
+                if (!isMounted) return;
+
+                const [galleryRes, settingsRes, upcomingRes, pastRes, activeScdRes, pastScdRes, teamRes] = results;
+
+                const cacheObj = {};
+
+                // 1. Gallery
+                if (galleryRes.status === 'fulfilled' && galleryRes.value?.data) {
+                    const photos = galleryRes.value.data;
+                    setGalleryPhotos(photos);
+                    cacheObj.galleryPhotos = photos;
                 }
 
-                setGalleryPhotos(photos);
-
-                const { data: globalSettings } = await supabase.from('global_settings').select('show_glimpse_gallery').single();
-                if (globalSettings && globalSettings.show_glimpse_gallery !== undefined) {
-                    setShowGlimpseGallery(globalSettings.show_glimpse_gallery === true);
+                // 2. Global Settings
+                if (settingsRes.status === 'fulfilled' && settingsRes.value?.data?.show_glimpse_gallery !== undefined) {
+                    const show = settingsRes.value.data.show_glimpse_gallery === true;
+                    setShowGlimpseGallery(show);
+                    cacheObj.showGlimpseGallery = show;
                 }
 
-                const { data: eventsData } = await supabase.from('events').select('*').in('status', ['upcoming', 'active']).order('date', { ascending: true }).limit(3);
-                if (eventsData) setEvents(eventsData);
+                // 3. Upcoming Events
+                if (upcomingRes.status === 'fulfilled' && upcomingRes.value?.data) {
+                    setUpcomingEvents(upcomingRes.value.data);
+                    cacheObj.upcomingEvents = upcomingRes.value.data;
+                }
 
-                const { data: scdEvent } = await supabase.from('community_events').select('*').eq('is_active', true).order('year', { ascending: false }).limit(1).maybeSingle();
-                if (scdEvent) setCommunityEvent(scdEvent);
+                // 4. Past Events
+                if (pastRes.status === 'fulfilled' && pastRes.value?.data) {
+                    setPastEvents(pastRes.value.data);
+                    cacheObj.pastEvents = pastRes.value.data;
+                }
 
-                const { data: teamData } = await supabase.from('team_members').select('*').order('display_order', { ascending: true }).order('created_at', { ascending: true });
-                if (teamData && teamData.length > 0) {
-                    // 1. Advisory Committee
+                // 5. Active Flagship SCD
+                if (activeScdRes.status === 'fulfilled' && activeScdRes.value?.data) {
+                    setActiveCommunityEvent(activeScdRes.value.data);
+                    cacheObj.activeCommunityEvent = activeScdRes.value.data;
+                }
+
+                // 6. Past Flagship SCD
+                if (pastScdRes.status === 'fulfilled' && pastScdRes.value?.data) {
+                    setPastCommunityEvents(pastScdRes.value.data);
+                    cacheObj.pastCommunityEvents = pastScdRes.value.data;
+                }
+
+                // 7. Team Members
+                if (teamRes.status === 'fulfilled' && teamRes.value?.data && teamRes.value.data.length > 0) {
+                    const teamData = teamRes.value.data;
                     const advisory = teamData.filter(m => m.category === 'Advisory' || m.category === 'Advisor');
                     setAdvisoryMembers(advisory);
+                    cacheObj.advisoryMembers = advisory;
 
-                    // 2. Academic Mentors / Faculty Mentors
                     const mentorList = teamData.filter(m => m.category === 'Mentor' || m.category === 'Faculty');
                     if (mentorList.length > 0) {
                         setTeamMembers(mentorList);
+                        cacheObj.teamMembers = mentorList;
                     } else {
                         const mainNames = ['Vipul Dabhi', 'Harshad Prajapati', 'Sandeep Suthar', 'Anand Patel'];
                         let mainMembers = teamData.filter(m => {
                             const name = (m.full_name || '').toLowerCase();
                             return mainNames.some(mainName => name.includes(mainName.toLowerCase()));
                         });
-
-                        // Sort to match requested order
                         mainMembers.sort((a, b) => {
                             const nameA = (a.full_name || '').toLowerCase();
                             const nameB = (b.full_name || '').toLowerCase();
-                            const indexA = mainNames.findIndex(n => nameA.includes(n.toLowerCase()));
-                            const indexB = mainNames.findIndex(n => nameB.includes(n.toLowerCase()));
-                            return indexA - indexB;
+                            return mainNames.findIndex(n => nameA.includes(n.toLowerCase())) - mainNames.findIndex(n => nameB.includes(n.toLowerCase()));
                         });
-
-                        // Fallback if none found
-                        if (mainMembers.length === 0) {
-                            mainMembers = teamData.slice(0, 4);
-                        }
-
+                        if (mainMembers.length === 0) mainMembers = teamData.slice(0, 4);
                         setTeamMembers(mainMembers);
+                        cacheObj.teamMembers = mainMembers;
                     }
 
-                    // 3. Founding Leaders
                     const founding = teamData.filter(m => m.category === 'Founding');
                     setFoundingMembers(founding);
-                } else {
-                    setAdvisoryMembers([]);
-                    setTeamMembers([]);
-                    setFoundingMembers([]);
+                    cacheObj.foundingMembers = founding;
+                }
+
+                // Save to cache for offline/instant reload
+                try {
+                    const prevCache = JSON.parse(localStorage.getItem('awscc_home_cache_v1') || '{}');
+                    localStorage.setItem('awscc_home_cache_v1', JSON.stringify({ ...prevCache, ...cacheObj }));
+                } catch (e) {
+                    // Ignore storage quota errors
                 }
             } catch (err) {
-                console.error("Error fetching data:", err);
+                console.error("Error fetching home data:", err);
             }
         };
+
         fetchData();
+
+        return () => {
+            isMounted = false;
+        };
     }, []);
 
     useGSAP(() => {
@@ -209,7 +281,7 @@ export default function Home() {
                 <div
                     className="absolute inset-0 opacity-20"
                     style={{
-                        backgroundImage: "url('/images/aws-sbg-ddu-students-cloud-workshop.png')",
+                        backgroundImage: "url('/images/aws-sbg-ddu-students-cloud-workshop.webp')",
                         backgroundSize: 'cover',
                         backgroundPosition: 'center'
                     }}
@@ -253,8 +325,8 @@ export default function Home() {
 
             {/* ABOUT SECTION */}
             <section className="py-24 bg-[#F9F9F9]">
-                <div className="container px-6 md:px-10 max-w-7xl mx-auto flex flex-col lg:flex-row items-center gap-16">
-                    <div className="w-full lg:w-1/2 flex flex-col items-start">
+                <div className="container px-6 md:px-10 max-w-7xl mx-auto flex flex-col lg:flex-row items-center gap-12 lg:gap-14">
+                    <div className="w-full lg:w-[42%] flex flex-col items-start">
                         <span className="text-[#0073BB] font-bold text-sm tracking-[0.15em] uppercase mb-4">
                             ABOUT US
                         </span>
@@ -269,10 +341,20 @@ export default function Home() {
                             <div className="absolute inset-0 bg-[#0C111D] transform scale-0 rounded-full group-hover:scale-[2.5] transition-transform duration-500 ease-out origin-center"></div>
                         </Link>
                     </div>
-                    <div className="w-full lg:w-1/2">
-                        <div className="border-l-[12px] border-[#0073BB] pl-0 shadow-2xl">
-                            {/* Fallback image if real one isn't present, but using generic grey block with text for now if missing, actually img is better */}
-                            <img src="/images/aws-sbg-ddu-students-cloud-workshop.png" alt="AWS Student Builder Group DDU students at cloud workshop Nadiad" className="w-full h-[400px] object-cover bg-gray-200" onError={(e) => { e.target.src = 'https://placehold.co/800x600/e2e8f0/64748b?text=Community+Image' }} />
+                    <div className="w-full lg:w-[58%]">
+                        <div className="border-l-[12px] border-[#0073BB] pl-0 shadow-2xl overflow-hidden rounded-sm">
+                            {/* Full width natural aspect ratio with modern WebP compression */}
+                            <picture>
+                                <source srcSet="/images/aws-sbg-ddu-students-cloud-workshop.webp" type="image/webp" />
+                                <img
+                                    src="/images/aws-sbg-ddu-students-cloud-workshop.png"
+                                    alt="AWS Student Builder Group DDU students at cloud workshop Nadiad"
+                                    className="w-full h-auto object-contain bg-gray-200 block"
+                                    loading="lazy"
+                                    decoding="async"
+                                    onError={(e) => { e.target.src = 'https://placehold.co/800x600/e2e8f0/64748b?text=Community+Image' }}
+                                />
+                            </picture>
                         </div>
                     </div>
                 </div>
@@ -295,94 +377,179 @@ export default function Home() {
                         </div>
                     </div>
 
+                    {/* Tab Switcher */}
                     <div className="flex flex-wrap items-center gap-4 mb-12">
-                        <Link href="/events" className="relative overflow-hidden group bg-white text-[#0C111D] font-bold px-8 py-3 rounded-full text-sm inline-flex justify-center items-center">
-                            <span className="relative z-10 group-hover:text-white transition-colors duration-300">Upcoming events</span>
-                            <div className="absolute inset-0 bg-[#0073BB] transform scale-0 rounded-full group-hover:scale-[2.5] transition-transform duration-500 ease-out origin-center"></div>
-                        </Link>
-                        <Link href="/events?tab=past" className="relative overflow-hidden group border border-white/30 text-white font-bold px-8 py-3 rounded-full text-sm inline-flex justify-center items-center">
-                            <span className="relative z-10 group-hover:text-[#0C111D] transition-colors duration-300">Past events</span>
-                            <div className="absolute inset-0 bg-white transform scale-0 rounded-full group-hover:scale-[2.5] transition-transform duration-500 ease-out origin-center"></div>
-                        </Link>
+                        {(() => {
+                            const upcomingTotal = (activeCommunityEvent ? 1 : 0) + upcomingEvents.length;
+                            const pastTotal = pastCommunityEvents.length + pastEvents.length;
+
+                            return (
+                                <>
+                                    <button
+                                        type="button"
+                                        onClick={() => setEventTab('upcoming')}
+                                        className={`relative overflow-hidden group font-bold px-8 py-3 rounded-full text-sm inline-flex justify-center items-center transition-all duration-300 ${
+                                            eventTab === 'upcoming'
+                                                ? 'bg-white text-[#0C111D] shadow-[0_0_20px_rgba(255,255,255,0.25)]'
+                                                : 'border border-white/30 text-white hover:border-white/60 hover:text-white bg-transparent'
+                                        }`}
+                                    >
+                                        <span className="relative z-10 transition-colors duration-300">
+                                            Upcoming events {upcomingTotal > 0 ? `(${upcomingTotal})` : ''}
+                                        </span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => setEventTab('past')}
+                                        className={`relative overflow-hidden group font-bold px-8 py-3 rounded-full text-sm inline-flex justify-center items-center transition-all duration-300 ${
+                                            eventTab === 'past'
+                                                ? 'bg-white text-[#0C111D] shadow-[0_0_20px_rgba(255,255,255,0.25)]'
+                                                : 'border border-white/30 text-white hover:border-white/60 hover:text-white bg-transparent'
+                                        }`}
+                                    >
+                                        <span className="relative z-10 transition-colors duration-300">
+                                            Past events {pastTotal > 0 ? `(${pastTotal})` : ''}
+                                        </span>
+                                    </button>
+                                </>
+                            );
+                        })()}
                     </div>
 
-                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-                        {(events.length > 0 || communityEvent) ? (
-                            <>
-                                {communityEvent && (() => {
-                                    const heroData = communityEvent.hero_data || {};
-                                    const desktopImg = heroData.desktop_image || heroData.popup_image || heroData.image || heroData.url;
-                                    const mobileImg = heroData.mobile_image || desktopImg;
+                    {/* Events Grid */}
+                    {(() => {
+                        const upcomingList = [
+                            ...(activeCommunityEvent ? [{ isScd: true, ...activeCommunityEvent }] : []),
+                            ...upcomingEvents.map(e => ({ isScd: false, ...e }))
+                        ];
 
-                                    return (
-                                        <Link href={`/scd/${communityEvent.year}`} className="block group h-full">
-                                            <div className="bg-[#1A1F2B] rounded-2xl h-full border border-brand-aws/50 group-hover:border-brand-aws transition-colors flex flex-col relative overflow-hidden">
+                        const pastList = [
+                            ...pastCommunityEvents.map(e => ({ isScd: true, ...e })),
+                            ...pastEvents.map(e => ({ isScd: false, ...e }))
+                        ];
 
-                                                {(desktopImg || mobileImg) && (
-                                                    <div className="h-48 w-full relative overflow-hidden shrink-0">
-                                                        {mobileImg && <img src={mobileImg} alt={communityEvent.title} className={`w-full h-full object-cover object-top group-hover:scale-105 transition-transform duration-500 ${desktopImg && desktopImg !== mobileImg ? 'sm:hidden' : ''}`} />}
-                                                        {desktopImg && desktopImg !== mobileImg && <img src={desktopImg} alt={communityEvent.title} className="w-full h-full object-cover object-top group-hover:scale-105 transition-transform duration-500 hidden sm:block" />}
+                        const currentList = eventTab === 'upcoming' ? upcomingList : pastList;
+                        const totalCount = currentList.length;
+                        const displayedEvents = currentList.slice(0, 3);
+
+                        return (
+                            <div>
+                                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                                    {displayedEvents.length > 0 ? (
+                                        displayedEvents.map((item) => {
+                                            if (item.isScd) {
+                                                const heroData = item.hero_data || {};
+                                                const desktopImg = heroData.desktop_image || heroData.popup_image || heroData.image || heroData.url;
+                                                const mobileImg = heroData.mobile_image || desktopImg;
+
+                                                return (
+                                                    <Link href={`/scd/${item.year}`} key={`scd-${item.id || item.year}`} className="block group h-full">
+                                                        <div className="bg-[#1A1F2B] rounded-2xl h-full border border-brand-aws/50 group-hover:border-brand-aws transition-colors flex flex-col relative overflow-hidden">
+                                                            {(desktopImg || mobileImg) && (
+                                                                <div className="h-48 w-full relative overflow-hidden shrink-0">
+                                                                    {mobileImg && <img src={mobileImg} alt={item.title} loading="lazy" decoding="async" className={`w-full h-full object-cover object-top group-hover:scale-105 transition-transform duration-500 ${desktopImg && desktopImg !== mobileImg ? 'sm:hidden' : ''}`} />}
+                                                                    {desktopImg && desktopImg !== mobileImg && <img src={desktopImg} alt={item.title} loading="lazy" decoding="async" className="w-full h-full object-cover object-top group-hover:scale-105 transition-transform duration-500 hidden sm:block" />}
+                                                                </div>
+                                                            )}
+
+                                                            <div className="p-8 flex flex-col flex-grow relative">
+                                                                <div className="absolute inset-0 bg-gradient-to-b from-brand-aws/10 to-transparent opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none"></div>
+                                                                <div className="mb-6 z-10 flex items-center gap-2">
+                                                                    <span className="px-4 py-1.5 rounded-full text-[10px] font-black uppercase tracking-widest bg-orange-500/20 text-orange-400">
+                                                                        {eventTab === 'past' ? 'FLAGSHIP • COMPLETED' : 'FLAGSHIP EVENT'}
+                                                                    </span>
+                                                                    {item.year && (
+                                                                        <span className="text-[10px] font-mono text-gray-400 font-bold px-2 py-1 rounded bg-white/5">
+                                                                            {item.year}
+                                                                        </span>
+                                                                    )}
+                                                                </div>
+                                                                <h3 className="text-white text-2xl font-bold mb-4 group-hover:text-brand-aws transition-colors leading-tight z-10">{item.title}</h3>
+                                                                <p className="text-gray-400 text-sm line-clamp-3 mb-6 flex-grow leading-relaxed z-10">
+                                                                    {item.about_data?.text ? item.about_data.text.slice(0, 140) + '...' : 'Our flagship annual multi-track cloud conference. Explore expert sessions, workshops, and community highlights.'}
+                                                                </p>
+
+                                                                <div className="mt-auto z-10 pt-4 border-t border-white/5">
+                                                                    <span className="inline-flex items-center gap-2 text-brand-aws font-bold text-sm group-hover:gap-3 transition-all">
+                                                                        {eventTab === 'past' ? 'Explore Archive' : 'View Event'} <ArrowRight size={16} />
+                                                                    </span>
+                                                                </div>
+                                                            </div>
+                                                        </div>
+                                                    </Link>
+                                                );
+                                            }
+
+                                            const titleLower = item.title?.toLowerCase() || '';
+                                            const isHackathon = titleLower.includes('hackathon');
+                                            const isFlagship = titleLower.includes('day') || titleLower.includes('flagship');
+                                            const badgeColor = isHackathon ? 'bg-yellow-500/20 text-yellow-400' : isFlagship ? 'bg-orange-500/20 text-orange-400' : 'bg-pink-500/20 text-pink-400';
+                                            const badgeText = isHackathon ? 'HACKATHON' : isFlagship ? 'FLAGSHIP' : 'MEETUP';
+                                            const targetLink = eventTab === 'past' ? '/events?tab=past' : '/events';
+
+                                            return (
+                                                <Link href={targetLink} key={`event-${item.id}`} className="block group h-full">
+                                                    <div className="bg-[#1A1F2B] rounded-2xl p-8 h-full border border-white/5 group-hover:border-white/20 transition-colors flex flex-col relative overflow-hidden">
+                                                        <div className="absolute inset-0 bg-gradient-to-b from-white/5 to-transparent opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none"></div>
+
+                                                        <div className="mb-6 flex items-center justify-between">
+                                                            <span className={`px-4 py-1.5 rounded-full text-[10px] font-black uppercase tracking-widest ${badgeColor}`}>
+                                                                {badgeText}
+                                                            </span>
+                                                            {item.date && (
+                                                                <span className="text-[10px] font-mono text-gray-400">
+                                                                    {new Date(item.date).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}
+                                                                </span>
+                                                            )}
+                                                        </div>
+                                                        <h3 className="text-white text-2xl font-bold mb-4 group-hover:text-brand-cyan transition-colors leading-tight">{item.title}</h3>
+                                                        <p className="text-gray-400 text-sm line-clamp-3 mb-6 flex-grow leading-relaxed">{item.description || 'Details coming soon. Stay tuned. 🚀'}</p>
+
+                                                        <div className="mt-auto pt-4 border-t border-white/5">
+                                                            <span className="inline-flex items-center gap-2 text-brand-cyan font-bold text-sm group-hover:gap-3 transition-all">
+                                                                {eventTab === 'past' ? 'View Recap' : 'View Event'} <ArrowRight size={16} />
+                                                            </span>
+                                                        </div>
                                                     </div>
-                                                )}
+                                                </Link>
+                                            );
+                                        })
+                                    ) : (
+                                        <div className="col-span-1 md:col-span-2 lg:col-span-3 text-center py-16 px-6 text-white/60 bg-[#1A1F2B] rounded-2xl border border-white/5 flex flex-col items-center justify-center space-y-4">
+                                            <p className="text-base font-medium">
+                                                {eventTab === 'upcoming'
+                                                    ? 'No upcoming events scheduled right now. Check back soon!'
+                                                    : 'No past events found in the archive.'}
+                                            </p>
+                                            {eventTab === 'upcoming' && pastList.length > 0 && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setEventTab('past')}
+                                                    className="px-6 py-2.5 rounded-full bg-white/10 hover:bg-white/20 text-brand-cyan text-xs font-bold transition-all border border-brand-cyan/30 flex items-center gap-2"
+                                                >
+                                                    <span>Browse Past Events ({pastList.length})</span>
+                                                    <ArrowRight size={14} />
+                                                </button>
+                                            )}
+                                        </div>
+                                    )}
+                                </div>
 
-                                                <div className="p-8 flex flex-col flex-grow relative">
-                                                    <div className="absolute inset-0 bg-gradient-to-b from-brand-aws/10 to-transparent opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none"></div>
-                                                    <div className="mb-6 z-10">
-                                                        <span className="px-4 py-1.5 rounded-full text-[10px] font-black uppercase tracking-widest bg-orange-500/20 text-orange-400">
-                                                            FLAGSHIP EVENT
-                                                        </span>
-                                                    </div>
-                                                    <h3 className="text-white text-2xl font-bold mb-4 group-hover:text-brand-aws transition-colors leading-tight z-10">{communityEvent.title}</h3>
-                                                    <p className="text-gray-400 text-sm line-clamp-3 mb-6 flex-grow leading-relaxed z-10">Join us for a full day of expert sessions, hands-on workshops, and massive networking opportunities.</p>
-
-                                                    <div className="mt-auto z-10 pt-4 border-t border-white/5">
-                                                        <span className="inline-flex items-center gap-2 text-brand-aws font-bold text-sm group-hover:gap-3 transition-all">
-                                                            View Event <ArrowRight size={16} />
-                                                        </span>
-                                                    </div>
-                                                </div>
-                                            </div>
+                                {/* View More Events Button (Shown ONLY when total events in current tab > 3) */}
+                                {totalCount > 3 && (
+                                    <div className="mt-12 flex justify-center">
+                                        <Link
+                                            href={eventTab === 'past' ? '/events?tab=past' : '/events'}
+                                            className="group relative inline-flex items-center gap-3 px-8 py-3.5 rounded-full bg-[#0073BB] hover:bg-[#005f9e] text-white font-bold text-sm shadow-[0_0_25px_rgba(0,115,187,0.35)] hover:shadow-[0_0_35px_rgba(0,115,187,0.6)] transition-all duration-300 hover:scale-105"
+                                        >
+                                            <span>View More Events ({totalCount})</span>
+                                            <ArrowRight size={18} className="group-hover:translate-x-1 transition-transform" />
                                         </Link>
-                                    );
-                                })()}
-                                {events.map((event) => {
-                                    const titleLower = event.title?.toLowerCase() || '';
-                                    const isHackathon = titleLower.includes('hackathon');
-                                    const isFlagship = titleLower.includes('day') || titleLower.includes('flagship');
-                                    const badgeColor = isHackathon ? 'bg-yellow-500/20 text-yellow-400' : isFlagship ? 'bg-orange-500/20 text-orange-400' : 'bg-pink-500/20 text-pink-400';
-                                    const badgeText = isHackathon ? 'HACKATHON' : isFlagship ? 'FLAGSHIP' : 'MEETUP';
-
-                                    return (
-                                        <Link href={`/events`} key={event.id} className="block group h-full">
-                                            <div className="bg-[#1A1F2B] rounded-2xl p-8 h-full border border-white/5 group-hover:border-white/20 transition-colors flex flex-col relative overflow-hidden">
-                                                {/* Optional faint gradient glow on hover */}
-                                                <div className="absolute inset-0 bg-gradient-to-b from-white/5 to-transparent opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none"></div>
-
-                                                <div className="mb-6">
-                                                    <span className={`px-4 py-1.5 rounded-full text-[10px] font-black uppercase tracking-widest ${badgeColor}`}>
-                                                        {badgeText}
-                                                    </span>
-                                                </div>
-                                                <h3 className="text-white text-2xl font-bold mb-4 group-hover:text-brand-cyan transition-colors leading-tight">{event.title}</h3>
-                                                <p className="text-gray-400 text-sm line-clamp-3 mb-6 flex-grow leading-relaxed">{event.description || 'Details coming soon. Stay tuned. 🚀'}</p>
-
-                                                <div className="mt-auto pt-4 border-t border-white/5">
-                                                    <span className="inline-flex items-center gap-2 text-brand-cyan font-bold text-sm group-hover:gap-3 transition-all">
-                                                        View Event <ArrowRight size={16} />
-                                                    </span>
-                                                </div>
-                                            </div>
-                                        </Link>
-                                    );
-                                })
-                                }
-                            </>
-                        ) : (
-                            <div className="col-span-3 text-center py-12 text-white/50 bg-[#1A1F2B] rounded-2xl border border-white/5">
-                                No upcoming events at the moment. Check back soon!
+                                    </div>
+                                )}
                             </div>
-                        )}
-                    </div>
+                        );
+                    })()}
                 </div>
             </section>
 
@@ -434,7 +601,7 @@ export default function Home() {
                                                         className={`glimpse-photo rounded-xl overflow-hidden shadow-2xl opacity-0 ${isMobile ? '' : spanClass} ${mobileImgClass} pointer-events-auto`}
                                                         data-startrot={startRot}
                                                     >
-                                                        <img src={photoData.url} alt={photoData.title || `Photo ${i + 1}`} className="w-full h-full object-cover" />
+                                                        <img src={photoData.url} alt={photoData.title || `Photo ${i + 1}`} loading="lazy" decoding="async" className="w-full h-full object-cover" />
                                                     </div>
                                                 );
                                             })}
@@ -496,7 +663,7 @@ export default function Home() {
                                                 )}
                                             </div>
                                             <div className="absolute bottom-0 left-0 right-0 h-[320px] sm:h-[260px] overflow-hidden rounded-b-3xl mt-4">
-                                                <img src={member.avatar_url || `https://ui-avatars.com/api/?name=${encodeURIComponent(member.full_name || 'Advisor')}&background=111111&color=fff`} alt={member.full_name || 'Advisor'} className="w-full h-full object-cover object-top group-hover:scale-105 transition-transform duration-500" />
+                                                <img src={member.avatar_url || `https://ui-avatars.com/api/?name=${encodeURIComponent(member.full_name || 'Advisor')}&background=111111&color=fff`} alt={member.full_name || 'Advisor'} loading="lazy" decoding="async" className="w-full h-full object-cover object-top group-hover:scale-105 transition-transform duration-500" />
                                             </div>
                                         </div>
                                     ))}
@@ -535,7 +702,7 @@ export default function Home() {
                                                 )}
                                             </div>
                                             <div className="absolute bottom-0 left-0 right-0 h-[320px] sm:h-[260px] overflow-hidden rounded-b-3xl mt-4">
-                                                <img src={member.avatar_url || `https://ui-avatars.com/api/?name=${encodeURIComponent(member.full_name || 'Mentor')}&background=111111&color=fff`} alt={member.full_name || 'Academic Mentor'} className="w-full h-full object-cover object-top group-hover:scale-105 transition-transform duration-500" />
+                                                <img src={member.avatar_url || `https://ui-avatars.com/api/?name=${encodeURIComponent(member.full_name || 'Mentor')}&background=111111&color=fff`} alt={member.full_name || 'Academic Mentor'} loading="lazy" decoding="async" className="w-full h-full object-cover object-top group-hover:scale-105 transition-transform duration-500" />
                                             </div>
                                         </div>
                                     ))}
@@ -574,7 +741,7 @@ export default function Home() {
                                                 )}
                                             </div>
                                             <div className="absolute bottom-0 left-0 right-0 h-[320px] sm:h-[260px] overflow-hidden rounded-b-3xl mt-4">
-                                                <img src={member.avatar_url || `https://ui-avatars.com/api/?name=${encodeURIComponent(member.full_name || 'Leader')}&background=111111&color=fff`} alt={member.full_name || 'Founding Leader'} className="w-full h-full object-cover object-top group-hover:scale-105 transition-transform duration-500" />
+                                                <img src={member.avatar_url || `https://ui-avatars.com/api/?name=${encodeURIComponent(member.full_name || 'Leader')}&background=111111&color=fff`} alt={member.full_name || 'Founding Leader'} loading="lazy" decoding="async" className="w-full h-full object-cover object-top group-hover:scale-105 transition-transform duration-500" />
                                             </div>
                                         </div>
                                     ))}

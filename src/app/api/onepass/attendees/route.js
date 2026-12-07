@@ -17,6 +17,7 @@ export async function GET(req) {
         const workshopId = searchParams.get('workshop_id') || '';
         const checkedInBy = searchParams.get('checked_in_by') || '';
         const counter = searchParams.get('counter') || '';
+        const ticketType = searchParams.get('ticket_type') || searchParams.get('ticket') || '';
         const qr = searchParams.get('qr') || '';
 
         if (!eventId) {
@@ -38,18 +39,21 @@ export async function GET(req) {
             return NextResponse.json({ found: true, attendee: profile });
         }
 
-        const attendees = OnePassDB.getAttendees(eventId, {
+        const attendees = await OnePassDB.getAttendees(eventId, {
             search,
             check_in_status: checkInStatus || undefined,
             assigned_track_id: trackId || undefined,
             assigned_workshop_id: workshopId || undefined,
             checked_in_by: checkedInBy || undefined,
-            counter: counter || undefined
+            counter: counter || undefined,
+            ticket_type: ticketType || undefined
         });
 
         // Enrich with track names for easy table display
-        const tracks = OnePassDB.getTracks(eventId);
-        const workshops = OnePassDB.getWorkshops(eventId);
+        const [tracks, workshops] = await Promise.all([
+            OnePassDB.getTracks(eventId),
+            OnePassDB.getWorkshops(eventId)
+        ]);
 
         const enriched = attendees.map(a => ({
             ...a,
@@ -57,7 +61,13 @@ export async function GET(req) {
             workshop_name: a.assigned_workshop_id ? workshops.find(w => w.id === a.assigned_workshop_id)?.name : null
         }));
 
-        return NextResponse.json({ attendees: enriched, total: enriched.length });
+        return NextResponse.json({ attendees: enriched, total: enriched.length }, {
+            headers: {
+                'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',
+                'Pragma': 'no-cache',
+                'Expires': '0'
+            }
+        });
     } catch (e) {
         console.error('[OnePass Attendees GET]', e);
         return NextResponse.json({ error: 'Failed to fetch attendees' }, { status: 500 });
@@ -80,7 +90,7 @@ export async function POST(req) {
         }
 
         // Check for duplicate email in event
-        const existingAttendees = OnePassDB.getAttendees(eventId);
+        const existingAttendees = await OnePassDB.getAttendees(eventId);
         if (existingAttendees.some(a => a.email.toLowerCase() === attendeeData.email.toLowerCase())) {
             return NextResponse.json({ error: 'An attendee with this email already exists in this event.' }, { status: 409 });
         }
